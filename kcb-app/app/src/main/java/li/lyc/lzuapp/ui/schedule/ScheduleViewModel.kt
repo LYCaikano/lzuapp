@@ -5,7 +5,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import li.lyc.lzuapp.data.db.CourseEntity
 import li.lyc.lzuapp.data.db.SemesterEntity
+import li.lyc.lzuapp.data.repo.CourseRefreshResult
 import li.lyc.lzuapp.data.repo.CourseRepository
+import li.lyc.lzuapp.data.repo.CourseSyncWarning
 import li.lyc.lzuapp.data.repo.SyncFailReason
 import li.lyc.lzuapp.data.repo.SyncResult
 import kotlinx.coroutines.channels.Channel
@@ -40,6 +42,7 @@ data class ScheduleUiState(
     val showNoonClasses: Boolean = false,
     /** 是否显示已隐藏的课程（false = 彻底不渲染；内存态，重进 App 恢复关闭） */
     val showHiddenCourses: Boolean = false,
+    val resolvingCourseSync: Boolean = false,
 )
 
 class ScheduleViewModelFactory(
@@ -59,6 +62,9 @@ class ScheduleViewModel(
 
     private val _uiState = MutableStateFlow(ScheduleUiState())
     val uiState: StateFlow<ScheduleUiState> = _uiState.asStateFlow()
+
+    val courseSyncWarning: StateFlow<CourseSyncWarning?> = repo.observeCourseSyncWarning()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /**
      * 同步状态播报（一次性事件，Snackbar 用）。
@@ -124,17 +130,7 @@ class ScheduleViewModel(
                 if (s.isLoggedIn && !lastLoggedIn) {
                     _uiState.value = _uiState.value.copy(loading = true, syncStatusText = "同步中")
                     announce("同步中")
-                    when (val r = repo.silentRefresh()) {
-                        is SyncResult.Success -> _uiState.value = _uiState.value.copy(
-                            loading = false, refreshing = false, error = null,
-                            syncStatusText = "同步成功", syncStatusError = false,
-                        ).also { announce("同步成功") }
-                        is SyncResult.Failed -> _uiState.value = _uiState.value.copy(
-                            loading = false, refreshing = false,
-                            error = if (hasLocalData()) null else r.message,
-                            syncStatusText = r.statusText(), syncStatusError = true,
-                        ).also { announce(r.statusText()) }
-                    }
+                    finishRefresh(repo.silentRefresh(), silent = true)
                 }
                 lastLoggedIn = s.isLoggedIn
             }
@@ -157,20 +153,48 @@ class ScheduleViewModel(
 
     fun refresh() {
         val now = System.currentTimeMillis()
-        if (now - lastRefreshAt < 500) return
+        val state = _uiState.value
+        if (now - lastRefreshAt < 500 || state.loading || state.refreshing ||
+            state.resolvingCourseSync || courseSyncWarning.value != null
+        ) return
         lastRefreshAt = now
-        _uiState.value = _uiState.value.copy(refreshing = true, error = null, syncStatusText = "同步中")
+        _uiState.value = state.copy(refreshing = true, error = null, syncStatusText = "同步中", syncStatusError = false)
         announce("同步中")
         viewModelScope.launch {
-            when (val r = repo.forceRefresh()) {
-                is SyncResult.Success -> _uiState.value = _uiState.value.copy(
-                    refreshing = false, syncStatusText = "同步成功", syncStatusError = false,
-                ).also { announce("同步成功") }
-                is SyncResult.Failed -> _uiState.value = _uiState.value.copy(
-                    refreshing = false, error = r.message,
-                    syncStatusText = r.statusText(), syncStatusError = true,
-                ).also { announce(r.statusText()) }
+            finishRefresh(repo.forceRefresh(), silent = false)
+        }
+    }
+
+    private suspend fun finishRefresh(result: CourseRefreshResult, silent: Boolean) {
+        val status = when (result) {
+            SyncResult.Success -> "同步成功"
+            is SyncResult.Failed -> result.statusText()
+            CourseRefreshResult.AwaitingDecision -> "待确认"
+        }
+        val error = (result as? SyncResult.Failed)?.message?.takeUnless { silent && hasLocalData() }
+        _uiState.value = _uiState.value.copy(
+            loading = false, refreshing = false, error = error,
+            syncStatusText = status, syncStatusError = result is SyncResult.Failed,
+        )
+        if (result != CourseRefreshResult.AwaitingDecision) announce(status)
+    }
+
+    fun resolveCourseSync(warning: CourseSyncWarning, merge: Boolean) {
+        if (_uiState.value.resolvingCourseSync || courseSyncWarning.value !== warning) return
+        _uiState.value = _uiState.value.copy(resolvingCourseSync = true, error = null, syncStatusError = false)
+        viewModelScope.launch {
+            val result = repo.resolveCourseSync(warning, merge)
+            val status = when (result) {
+                SyncResult.Success -> if (merge) "课表已合并" else "已忽略本次同步"
+                is SyncResult.Failed -> result.message
             }
+            _uiState.value = _uiState.value.copy(
+                resolvingCourseSync = false,
+                error = (result as? SyncResult.Failed)?.message,
+                syncStatusText = status,
+                syncStatusError = result is SyncResult.Failed,
+            )
+            announce(status)
         }
     }
 
@@ -224,11 +248,8 @@ class ScheduleViewModel(
 }
 
 /** 同步结果 -> 状态小字 */
-private fun SyncResult.statusText(): String = when (this) {
-    is SyncResult.Success -> "同步成功"
-    is SyncResult.Failed -> when (reason) {
-        SyncFailReason.LOGIN -> "登录状态失效"
-        SyncFailReason.NETWORK -> "无网络"
-        SyncFailReason.OTHER -> "同步失败"
-    }
+private fun SyncResult.Failed.statusText(): String = when (reason) {
+    SyncFailReason.LOGIN -> "登录状态失效"
+    SyncFailReason.NETWORK -> "无网络"
+    SyncFailReason.OTHER -> "同步失败"
 }

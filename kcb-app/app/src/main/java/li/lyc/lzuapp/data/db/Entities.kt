@@ -1,5 +1,6 @@
 package li.lyc.lzuapp.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -30,6 +31,8 @@ data class CourseEntity(
     /** true = 用户自定义课程 */
     val isCustom: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis(),
+    /** 用户合并时保留的缺失课程；服务端再次返回该条目时自然清除。 */
+    @ColumnInfo(defaultValue = "0") val retainedAfterMerge: Boolean = false,
 )
 
 @Entity(tableName = "semester")

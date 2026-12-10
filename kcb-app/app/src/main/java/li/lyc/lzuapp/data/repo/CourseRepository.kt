@@ -2,6 +2,7 @@ package li.lyc.lzuapp.data.repo
 
 import android.content.Context
 import android.util.Log
+import androidx.room.withTransaction
 import li.lyc.lzuapp.data.AuthStore
 import li.lyc.lzuapp.data.api.ApiException
 import li.lyc.lzuapp.data.api.LzuApi
@@ -17,7 +18,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -33,7 +36,11 @@ sealed interface LoginResult {
     data class Failed(val message: String, val reason: SyncFailReason = SyncFailReason.OTHER) : LoginResult
 }
 
-sealed interface SyncResult {
+sealed interface CourseRefreshResult {
+    data object AwaitingDecision : CourseRefreshResult
+}
+
+sealed interface SyncResult : CourseRefreshResult {
     data object Success : SyncResult
     data class Failed(val message: String, val reason: SyncFailReason = SyncFailReason.OTHER) : SyncResult
 }
@@ -380,6 +387,23 @@ class CourseRepository(
 
     private val refreshMutex = Mutex()
 
+    private data class CourseSnapshot(
+        val semester: SemesterEntity?,
+        val officialCourses: List<CourseEntity>,
+        val customCourses: List<CourseEntity>,
+    )
+
+    private data class PendingCourseSync(
+        val warning: CourseSyncWarning,
+        val snapshot: CourseSnapshot,
+        val generation: Long,
+        val username: String,
+    )
+
+    private val pendingCourseSync = MutableStateFlow<PendingCourseSync?>(null)
+
+    fun observeCourseSyncWarning(): Flow<CourseSyncWarning?> = pendingCourseSync.map { it?.warning }
+
     /** ST 票据仅可兑换一次：ensureAccessToken 必须串行，否则并发兑换会失败 */
     private val tokenMutex = Mutex()
 
@@ -467,7 +491,7 @@ class CourseRepository(
      * 并发去重：已有刷新在进行时直接返回（ST 票据仅可兑换一次，避免双兑换失败）。
      * 失败不抛错（保留缓存），返回结果供 UI 提示。
      */
-    suspend fun silentRefresh(): SyncResult {
+    suspend fun silentRefresh(): CourseRefreshResult {
         if (!refreshMutex.tryLock()) return SyncResult.Success
         try {
             return doRefresh()
@@ -477,31 +501,36 @@ class CourseRepository(
     }
 
     /** 主动同步（带 UI 反馈，排队等待进行中的刷新） */
-    suspend fun forceRefresh(): SyncResult = refreshMutex.withLock { doRefresh() }
+    suspend fun forceRefresh(): CourseRefreshResult = refreshMutex.withLock { doRefresh() }
 
     /**
      * 同步入口。登录态类失败（被挤掉/风控瞬态）时，间隔 500ms 后台静默重试一整轮，
      * 仍失败才把「登录状态失效」报给 UI（避免瞬态抖动误报）。
      */
-    private suspend fun doRefresh(): SyncResult {
-        val r = doRefreshOnce()
+    private suspend fun doRefresh(): CourseRefreshResult {
+        if (pendingCourseSync.value != null) return CourseRefreshResult.AwaitingDecision
+        val generation = authGeneration.get()
+        val username = authStore.current().username
+        val r = doRefreshOnce(generation, username)
         if (r is SyncResult.Failed && r.reason == SyncFailReason.LOGIN) {
             kotlinx.coroutines.delay(500)
-            val retry = doRefreshOnce()
-            if (retry is SyncResult.Success) return retry
+            val retry = doRefreshOnce(generation, username)
+            if (retry !is SyncResult.Failed) return retry
         }
         return r
     }
 
-    private suspend fun doRefreshOnce(): SyncResult {
+    private suspend fun doRefreshOnce(generation: Long, username: String): CourseRefreshResult {
         val s = authStore.current()
         if (!s.isLoggedIn) return SyncResult.Failed("未登录", SyncFailReason.LOGIN)
+        if (generation != authGeneration.get() || s.username != username) return staleCourseSync()
 
         val token = if (s.accessValid) {
             s.accessToken
         } else {
             val r = ensureAccessToken()
             r.getOrElse {
+                if (it is CancellationException) throw it
                 return SyncResult.Failed(
                     if (it is java.io.IOException) "无网络" else "登录状态失效",
                     if (it is java.io.IOException) SyncFailReason.NETWORK else SyncFailReason.LOGIN,
@@ -511,31 +540,26 @@ class CourseRepository(
 
         // 先正常同步；接口报错（登录态被挤掉/风控/限流）时强制重新登录后重试一次。
         // 失败绝不吞掉报成功，也绝不因此清空本地缓存。
-        val first = runCatching { syncCourses(token) }
-        if (first.isSuccess) {
-            refreshUserInfo()
-            return SyncResult.Success
+        val result = runCatching { syncCourses(token, generation, username) }.getOrElse { e ->
+            if (e is CancellationException) throw e
+            if (e is java.io.IOException) return SyncResult.Failed("无网络", SyncFailReason.NETWORK)
+            if (generation != authGeneration.get()) return staleCourseSync()
+            runCatching {
+                val t = forceReauth().getOrThrow()
+                syncCourses(t, generation, username)
+            }.getOrElse { retryError ->
+                if (retryError is CancellationException) throw retryError
+                SyncResult.Failed(
+                    if (retryError is java.io.IOException) "无网络" else "登录状态失效，请重新登录",
+                    if (retryError is java.io.IOException) SyncFailReason.NETWORK else SyncFailReason.LOGIN,
+                )
+            }
         }
-        val e = first.exceptionOrNull()!!
-        if (e is java.io.IOException) {
-            return SyncResult.Failed("无网络", SyncFailReason.NETWORK)
-        }
-
-        val retry = runCatching {
-            val t = forceReauth().getOrThrow()
-            syncCourses(t)
-        }
-        return if (retry.isSuccess) {
-            refreshUserInfo()
-            SyncResult.Success
-        } else {
-            val e2 = retry.exceptionOrNull()!!
-            SyncResult.Failed(
-                if (e2 is java.io.IOException) "无网络" else "登录状态失效，请重新登录",
-                if (e2 is java.io.IOException) SyncFailReason.NETWORK else SyncFailReason.LOGIN,
-            )
-        }
+        if (result == SyncResult.Success) refreshUserInfo()
+        return result
     }
+
+    private fun staleCourseSync() = SyncResult.Failed("登录状态已变化，请重新同步", SyncFailReason.LOGIN)
 
     /** 强制重新认证并换取新 access_token（登录态被挤掉/失效时的自愈；轻量续约优先） */
     private suspend fun forceReauth(): Result<String> = tokenMutex.withLock {
@@ -560,9 +584,11 @@ class CourseRepository(
      *   kch 无唯一性（多为 "0"）→ 用内容哈希生成确定性本地主键，跨周去重。
      * - 自定义课：`getKcXxByKcmc`（真实 kch / color / create_user_id）。
      */
-    private suspend fun syncCourses(token: String) {
-        val generation = authGeneration.get()
-        val xlxx = api.getXlxx(token).getOrElse { null }
+    private suspend fun syncCourses(token: String, generation: Long, username: String): CourseRefreshResult {
+        val xlxx = api.getXlxx(token).getOrElse {
+            if (it is CancellationException) throw it
+            null
+        }
 
         // 自定义课（真实 kch/颜色/创建人）
         val customRemote = api.getCourses(token).getOrThrow()
@@ -570,7 +596,7 @@ class CourseRepository(
         // 正式课：逐周拉取（服务端无全量接口）。限流并发 4——串行 20+ 次请求在弱网下
         // 会逼近 access_token 的 120s 寿命红线；任一周失败整轮抛错走自愈，
         // 绝不用半拉子数据覆盖本地缓存。
-        val totalWeeks = xlxx?.zzs?.toIntOrNull() ?: 20
+        val totalWeeks = xlxx?.zzs?.toIntOrNull()?.takeIf { it > 0 } ?: 20
         val officialByKey = java.util.concurrent.ConcurrentHashMap<String, CourseData>()
         coroutineScope {
             val permits = Semaphore(4)
@@ -586,42 +612,21 @@ class CourseRepository(
             }.forEach { it.await() }
         }
 
-        // 空响应保护：三路全空且校历也失败 = 服务端异常，抛错保留本地缓存
-        if (officialByKey.isEmpty() && customRemote.isEmpty() && xlxx == null) {
-            throw ApiException("课表数据异常（空响应），已保留本地缓存")
-        }
-
-        // 网络阶段不持认证锁；所有本地读写和同步时间只在会话仍有效时提交。
-        authMutex.withLock {
-            if (generation != authGeneration.get()) return@withLock
-            val current = authStore.current()
-            if (generation != authGeneration.get() || !current.isLoggedIn) return@withLock
-
-            if (xlxx != null) {
-                db.semesterDao().upsert(
-                    SemesterEntity(
-                        xn = xlxx.xn,
-                        xqm = xlxx.xqm,
-                        xq = xlxx.xq,
-                        currentWeek = xlxx.dqrqszzc?.toIntOrNull() ?: 1,
-                        totalWeeks = xlxx.zzs?.toIntOrNull() ?: 20,
-                        semesterStart = xlxx.ksrq,
-                    )
+        val snapshot = CourseSnapshot(
+            semester = xlxx?.takeIf { !it.xn.isNullOrBlank() && it.xqm?.toIntOrNull() != null }?.let {
+                SemesterEntity(
+                    xn = it.xn,
+                    xqm = it.xqm,
+                    xq = it.xq,
+                    currentWeek = it.dqrqszzc?.toIntOrNull() ?: 1,
+                    totalWeeks = totalWeeks,
+                    semesterStart = it.ksrq,
                 )
-            }
-            // 缺学期信息的历史本地自定义课补到当前学期
-            val semXn = xlxx?.xn
-            val semXqm = xlxx?.xqm?.toIntOrNull()
-            if (!semXn.isNullOrEmpty() && semXqm != null) {
-                db.courseDao().backfillCustomSemester(semXn, semXqm)
-            }
-
-            val customLocal = db.courseDao().getCustomCourses().associateBy { it.kch }
-            val myNo = current.username
-            val officialEntities = officialByKey.values.map { c ->
+            },
+            officialCourses = officialByKey.map { (key, c) ->
                 CourseEntity(
                     // 正式课 kch 服务端不具备唯一性（多为 "0"）：内容哈希做主键，跨同步稳定
-                    kch = "off_" + md5(officialKey(c)),
+                    kch = "off_" + md5(key),
                     kcmc = c.kcmc.orEmpty(),
                     jsxm = c.jsxm,
                     jc = c.jc ?: "00000000000000",
@@ -643,8 +648,8 @@ class CourseRepository(
                     createUserId = null,
                     isCustom = false,
                 )
-            }
-            val customEntities = customRemote.map { c ->
+            },
+            customCourses = customRemote.map { c ->
                 CourseEntity(
                     kch = c.kch ?: UUID.randomUUID().toString(),
                     kcmc = c.kcmc.orEmpty(),
@@ -665,23 +670,117 @@ class CourseRepository(
                     kcrq = c.kcrq,
                     // 服务端自定义课：创建人 = 当前学号（官方 App 添加的课本端可编辑/删除）
                     createUserId = c.createUserId,
-                    isCustom = customLocal.containsKey(c.kch) || (c.createUserId != null && c.createUserId == myNo),
+                    isCustom = c.createUserId == username,
                 )
+            },
+        )
+
+        // 比较发生在任何写入之前；需要确认时，保留整个本地课表和校历。
+        return authMutex.withLock {
+            val current = authStore.current()
+            if (generation != authGeneration.get() || !current.isLoggedIn || current.username != username) {
+                return@withLock staleCourseSync()
             }
-            val entities = officialEntities + customEntities
-            db.courseDao().upsertAll(entities)
-            // 移除服务端已不存在的同步课程（保留本地自定义）
-            val syncedIds = entities.map { it.kch }.toSet()
-            db.courseDao().getAll().filter { !it.isCustom && it.kch !in syncedIds }
-                .forEach { db.courseDao().deleteByKch(it.kch) }
-            // 本地补传成功的课程（local* 副本）与云端自定义课重复：以云端为准清理（同学期内比较）。
-            // 只跟云端自定义课比（正式课与自定义课同名同时段属巧合，不能误删）
+
+            val received = snapshot.officialCourses + snapshot.customCourses
+            val warning = db.withTransaction {
+                val cached = db.courseDao().getAll()
+                val cachedSemester = db.semesterDao().get()
+                val loss = findMassCourseLoss(cached, received, cachedSemester, snapshot.semester)
+                if (loss == null) {
+                    // 无本地基准且三路全空时仍走原有的空响应保护。
+                    if (received.isEmpty() && snapshot.semester == null) {
+                        throw ApiException("课表数据异常（空响应），已保留本地缓存")
+                    }
+                    val removed = coursesToRemoveAfterSync(cached, received, cachedSemester, snapshot.semester)
+                    applyCourseSnapshot(snapshot, cached, removed)
+                }
+                loss
+            }
+            if (warning != null) {
+                pendingCourseSync.value = PendingCourseSync(warning, snapshot, generation, username)
+                CourseRefreshResult.AwaitingDecision
+            } else {
+                touchCourseSync()
+                SyncResult.Success
+            }
+        }
+    }
+
+    suspend fun resolveCourseSync(warning: CourseSyncWarning, merge: Boolean): SyncResult =
+        refreshMutex.withLock {
+            authMutex.withLock auth@{
+                val pending = pendingCourseSync.value
+                val current = authStore.current()
+                if (pending == null || pending.warning !== warning) {
+                    return@auth SyncResult.Failed("本次同步已结束")
+                }
+                if (pending.generation != authGeneration.get() || !current.isLoggedIn ||
+                    pending.username != current.username
+                ) {
+                    pendingCourseSync.value = null
+                    return@auth staleCourseSync()
+                }
+
+                if (merge) {
+                    try {
+                        db.withTransaction {
+                            val dao = db.courseDao()
+                            val cached = dao.getAll()
+                            val missingIds = warning.missingCourses.mapTo(HashSet()) { it.kch }
+                            val retained = cached.filter { it.kch in missingIds && !it.retainedAfterMerge }
+                                .map { it.copy(retainedAfterMerge = true) }
+                            dao.upsertAll(retained)
+                            applyCourseSnapshot(pending.snapshot, cached)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e("Kcb", "merge course sync failed", e)
+                        return@auth SyncResult.Failed("合并失败，请重试")
+                    }
+                    touchCourseSync()
+                }
+                pendingCourseSync.value = null
+                SyncResult.Success
+            }
+        }
+
+    /** 在 Room 事务内应用快照。合并时只新增或更新同步到的课程。 */
+    private suspend fun applyCourseSnapshot(
+        snapshot: CourseSnapshot,
+        cachedCourses: List<CourseEntity>,
+        coursesToRemove: List<CourseEntity> = emptyList(),
+    ) {
+        val dao = db.courseDao()
+        snapshot.semester?.let { semester ->
+            db.semesterDao().upsert(semester)
+            val year = semester.xn
+            val term = semester.xqm?.toIntOrNull()
+            if (year != null && term != null) dao.backfillCustomSemester(year, term)
+        }
+
+        val customIds = cachedCourses.filter { it.isCustom }.mapTo(HashSet()) { it.kch }
+        val customEntities = snapshot.customCourses.map { course ->
+            if (course.kch in customIds) course.copy(isCustom = true) else course
+        }
+        dao.upsertAll(snapshot.officialCourses + customEntities)
+        coursesToRemove.forEach { dao.deleteByKch(it.kch) }
+        // 本地补传成功后，以同学期的云端自定义课为准清理重复的 local* 副本。
+        if (customEntities.isNotEmpty()) {
             val remoteKeys = customEntities.map { CourseKey(it.kcmc, it.skxql, it.jc, it.xn, it.xqm) }.toSet()
-            db.courseDao().getAll().filter {
-                it.isCustom && it.kch.startsWith("local") &&
+            dao.getCustomCourses().filter {
+                it.kch.startsWith("local") &&
                     CourseKey(it.kcmc, it.skxql, it.jc, it.xn, it.xqm) in remoteKeys
-            }.forEach { db.courseDao().deleteByKch(it.kch) }
+            }.forEach { dao.deleteByKch(it.kch) }
+        }
+    }
+
+    private suspend fun touchCourseSync() {
+        try {
             authStore.touchSync()
+        } catch (e: java.io.IOException) {
+            Log.w("Kcb", "could not record course sync time", e)
         }
     }
 
@@ -872,6 +971,7 @@ class CourseRepository(
         withContext(NonCancellable) {
             authMutex.withLock {
                 try {
+                    pendingCourseSync.value = null
                     authStore.clearAccountData()
                     db.courseDao().deleteAll()
                     db.semesterDao().clear()

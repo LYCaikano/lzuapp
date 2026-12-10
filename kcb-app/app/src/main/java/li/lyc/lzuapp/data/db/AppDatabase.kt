@@ -78,7 +78,7 @@ interface HiddenCourseDao {
 
 @Database(
     entities = [CourseEntity::class, SemesterEntity::class, HiddenCourseEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -101,6 +101,12 @@ abstract class AppDatabase : RoomDatabase() {
                     "CREATE TABLE IF NOT EXISTS `hidden_courses` " +
                         "(`kch` TEXT NOT NULL, `week` INTEGER NOT NULL, PRIMARY KEY(`kch`, `week`))",
                 )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE courses ADD COLUMN retainedAfterMerge INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

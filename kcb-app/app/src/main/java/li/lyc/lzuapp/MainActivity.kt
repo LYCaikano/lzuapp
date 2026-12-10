@@ -46,6 +46,7 @@ import li.lyc.lzuapp.ui.dorm.DormViewModel
 import li.lyc.lzuapp.ui.dorm.DormViewModelFactory
 import li.lyc.lzuapp.ui.login.LoginScreen
 import li.lyc.lzuapp.ui.profile.ProfileScreen
+import li.lyc.lzuapp.ui.schedule.CourseSyncDialog
 import li.lyc.lzuapp.ui.schedule.ScheduleScreen
 import li.lyc.lzuapp.ui.schedule.ScheduleViewModel
 import li.lyc.lzuapp.ui.schedule.ScheduleViewModelFactory
@@ -92,6 +93,7 @@ class MainActivity : ComponentActivity() {
                 val scheduleVm: ScheduleViewModel = viewModel(
                     factory = ScheduleViewModelFactory(container.repository, container.authStore)
                 )
+                val courseSyncWarning by scheduleVm.courseSyncWarning.collectAsStateWithLifecycle()
                 // 查寝页 ViewModel（Activity 作用域：snackbar 统一在 Activity 层播报）
                 val dormVm: DormViewModel = viewModel(
                     factory = DormViewModelFactory(container.fdmRepository, applicationContext)
@@ -330,6 +332,18 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             modifier = Modifier.safeDrawingPadding(),
+                        )
+                    }
+                }
+                if (loggedIn) {
+                    courseSyncWarning?.let { warning ->
+                        val scheduleState by scheduleVm.uiState.collectAsStateWithLifecycle()
+                        CourseSyncDialog(
+                            warning = warning,
+                            resolving = scheduleState.resolvingCourseSync,
+                            error = scheduleState.error,
+                            onIgnore = { scheduleVm.resolveCourseSync(warning, merge = false) },
+                            onMerge = { scheduleVm.resolveCourseSync(warning, merge = true) },
                         )
                     }
                 }

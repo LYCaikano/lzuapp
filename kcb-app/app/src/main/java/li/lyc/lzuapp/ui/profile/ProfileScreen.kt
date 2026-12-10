@@ -1,5 +1,8 @@
 package li.lyc.lzuapp.ui.profile
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -55,13 +58,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import li.lyc.lzuapp.BuildConfig
+import li.lyc.lzuapp.R
 import li.lyc.lzuapp.data.AuthStore
 import li.lyc.lzuapp.data.repo.CourseRepository
 import li.lyc.lzuapp.data.repo.FdmRepository
@@ -217,6 +225,7 @@ fun ProfileScreen(
     ) { padding ->
         when (page) {
             ProfilePage.HOME -> SettingsContent(padding) {
+                val context = LocalContext.current
                 SettingsEntryCard(
                     icon = Icons.Default.AccountCircle,
                     title = "我的",
@@ -246,12 +255,34 @@ fun ProfileScreen(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        "v${li.lyc.lzuapp.BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 4.dp),
-                    )
+                    TextButton(
+                        onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, "https://github.com/LYCaikano/lzuapp".toUri())
+                                .addCategory(Intent.CATEGORY_BROWSABLE)
+                            // 用通用 HTTPS 地址匹配浏览器，打开时仍传递实际的仓库地址。
+                            intent.selector = Intent(Intent.ACTION_VIEW, "https:".toUri())
+                                .addCategory(Intent.CATEGORY_BROWSABLE)
+                            try {
+                                context.startActivity(intent)
+                            } catch (_: ActivityNotFoundException) {
+                                Toast.makeText(context, "未找到可用的浏览器", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 4.dp),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_github),
+                            contentDescription = "GitHub 项目仓库",
+                            modifier = Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "lzuapp",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                     Spacer(Modifier.weight(1f))
                     TextButton(
                         onClick = { showAgreement = true },
@@ -265,6 +296,11 @@ fun ProfileScreen(
                     }
                     MadeByLyc()
                 }
+                Text(
+                    "v${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             ProfilePage.ACCOUNT -> SettingsContent(padding) {
