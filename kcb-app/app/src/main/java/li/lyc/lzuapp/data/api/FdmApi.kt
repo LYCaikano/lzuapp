@@ -1,5 +1,7 @@
 package li.lyc.lzuapp.data.api
 
+import li.lyc.lzuapp.net.newDebugTlsCall
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -113,7 +115,7 @@ class FdmApi {
     /** 无重定向 GET，返回 (HTTP code, Location) */
     private fun getNoRedirect(url: String): Pair<Int, String?> {
         val req = Request.Builder().url(url).get().header("User-Agent", UA).build()
-        loginClient.newCall(req).execute().use { resp ->
+        loginClient.newDebugTlsCall(req).execute().use { resp ->
             return resp.code to resp.header("Location")
         }
     }
@@ -181,7 +183,7 @@ class FdmApi {
             .header("Content-Type", "application/json;charset=UTF-8")
             .header("X-Requested-With", "XMLHttpRequest")
             .build()
-        apiClient.newCall(req).execute().use { resp ->
+        apiClient.newDebugTlsCall(req).execute().use { resp ->
             if (resp.code in 300..399) throw FdmException("登录状态失效", isAuth = true)
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw FdmException("HTTP ${resp.code}")
@@ -288,7 +290,7 @@ class FdmApi {
         }.build()
         val req = Request.Builder().url(host).post(multipart).header("User-Agent", UA).build()
         withContext(Dispatchers.IO) {
-            plainClient.newCall(req).execute().use { resp ->
+            plainClient.newDebugTlsCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw FdmException("照片上传失败(${resp.code})")
             }
         }

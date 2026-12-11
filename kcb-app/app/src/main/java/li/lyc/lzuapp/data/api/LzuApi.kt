@@ -1,5 +1,7 @@
 package li.lyc.lzuapp.data.api
 
+import li.lyc.lzuapp.net.newDebugTlsCall
+
 import li.lyc.lzuapp.data.api.model.AccessTokenData
 import li.lyc.lzuapp.data.api.model.CourseData
 import li.lyc.lzuapp.data.api.model.GatewayResponse
@@ -159,7 +161,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
             val url = "$APPSERVICE/auth/token/accessTokenBySt?st=${java.net.URLEncoder.encode(st, "UTF-8")}&service=${java.net.URLEncoder.encode(SERVICE_URL, "UTF-8")}"
             val request = Request.Builder().url(url).get().build()
             runCatching {
-                client.newCall(request).execute().use { resp ->
+                client.newDebugTlsCall(request).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
                     val gw = json.decodeFromString<GatewayResponse<AccessTokenData>>(text)
@@ -219,7 +221,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                     .header("Authorization", token)
                     .header("Cookie", "eusp_token=$token")
                     .build()
-                client.newCall(request).execute().use { resp ->
+                client.newDebugTlsCall(request).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
                     val gw = json.decodeFromString<GatewayResponse<List<CourseData>>>(text)
@@ -263,7 +265,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                     .header("Authorization", token)
                     .header("Cookie", "eusp_token=$token")
                     .build()
-                client.newCall(request).execute().use { resp ->
+                client.newDebugTlsCall(request).execute().use { resp ->
                     val text = resp.body?.string().orEmpty().trim()
                     if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
                     // 成功是裸 URL 字符串；失败是 GatewayResponse JSON（code 前置给上层重试判定）
@@ -299,7 +301,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                 if (authorization.isNotEmpty()) header("Authorization", authorization)
             }
             .build()
-        client.newCall(request).execute().use { resp ->
+        client.newDebugTlsCall(request).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
             val final = if (decryptResp) LzuCrypto.decryptHex(text) else text
@@ -322,7 +324,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                 if (decryptResp) header("Transfer-Encrypt", "true")
             }
             .build()
-        client.newCall(request).execute().use { resp ->
+        client.newDebugTlsCall(request).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
             val final = if (decryptResp) LzuCrypto.decryptHex(text) else text
@@ -343,7 +345,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
             .url(GATEWAY + path)
             .post(form)
             .build()
-        client.newCall(request).execute().use { resp ->
+        client.newDebugTlsCall(request).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
             val gw = json.decodeFromString<GatewayResponse<T>>(text)
@@ -360,7 +362,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                 .header("Authorization", token)
                 .header("Cookie", "eusp_token=$token")
                 .build()
-            client.newCall(request).execute().use { resp ->
+            client.newDebugTlsCall(request).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
                 val gw = json.decodeFromString<GatewayResponse<T>>(text)

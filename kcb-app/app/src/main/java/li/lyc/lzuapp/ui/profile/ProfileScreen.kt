@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
@@ -75,6 +76,7 @@ import li.lyc.lzuapp.data.repo.CourseRepository
 import li.lyc.lzuapp.data.repo.FdmRepository
 import li.lyc.lzuapp.data.repo.LoginResult
 import li.lyc.lzuapp.data.repo.SyncResult
+import li.lyc.lzuapp.net.DebugTls
 import li.lyc.lzuapp.theme.ThemeColor
 import li.lyc.lzuapp.theme.ThemeMode
 import li.lyc.lzuapp.ui.apps.AppCatalog
@@ -97,6 +99,7 @@ private enum class ProfilePage(val title: String) {
     PERSONALIZATION("个性化"),
     APP_MANAGEMENT("应用管理"),
     OTHER("其他设置"),
+    DEBUG("调试设置"),
     REAUTHENTICATION("重新认证"),
 }
 
@@ -112,6 +115,8 @@ fun ProfileScreen(
     var page by remember { mutableStateOf(ProfilePage.HOME) }
     var confirmLogout by remember { mutableStateOf(false) }
     var showAgreement by remember { mutableStateOf(false) }
+    var showDebugSafety by remember { mutableStateOf(false) }
+    val unsafeTls by DebugTls.enabled.collectAsStateWithLifecycle()
     var checkingLogin by remember { mutableStateOf(false) }
     var accountMessage by remember { mutableStateOf("") }
     var refreshError by remember { mutableStateOf<String?>(null) }
@@ -181,6 +186,7 @@ fun ProfileScreen(
                 cancelRefresh()
                 page = ProfilePage.HOME
             }
+            ProfilePage.DEBUG -> page = ProfilePage.OTHER
             else -> page = ProfilePage.HOME
         }
     }
@@ -194,6 +200,15 @@ fun ProfileScreen(
 
     if (showAgreement) {
         AgreementDialog(onDismiss = { showAgreement = false })
+    }
+    if (showDebugSafety) {
+        DebugSafetyDialog(
+            onCancel = { showDebugSafety = false },
+            onAccept = {
+                showDebugSafety = false
+                page = ProfilePage.DEBUG
+            },
+        )
     }
 
     Scaffold(
@@ -211,6 +226,7 @@ fun ProfileScreen(
                                         cancelRefresh()
                                         page = ProfilePage.HOME
                                     }
+                                    ProfilePage.DEBUG -> page = ProfilePage.OTHER
                                     else -> page = ProfilePage.HOME
                                 }
                             },
@@ -247,7 +263,7 @@ fun ProfileScreen(
                 SettingsEntryCard(
                     icon = Icons.Default.Tune,
                     title = "其他设置",
-                    subtitle = "高德 API key",
+                    subtitle = if (unsafeTls) "SSL 验证已关闭（不安全）" else "高德 API key · 调试设置",
                     onClick = { page = ProfilePage.OTHER },
                 )
                 Spacer(Modifier.height(16.dp))
@@ -436,6 +452,17 @@ fun ProfileScreen(
             }
 
             ProfilePage.OTHER -> SettingsContent(padding) {
+                SettingsEntryCard(
+                    icon = Icons.Default.BugReport,
+                    title = "调试设置",
+                    subtitle = if (unsafeTls) "SSL 验证已关闭（不安全）" else "不安全，仅供开发与调试使用",
+                    onClick = { showDebugSafety = true },
+                )
+                if (unsafeTls) {
+                    TextButton(onClick = { DebugTls.setEnabled(false) }) {
+                        Text("立即恢复 SSL 证书验证", color = MaterialTheme.colorScheme.error)
+                    }
+                }
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
                         Text("高德 API key", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
@@ -498,6 +525,10 @@ fun ProfileScreen(
                     }
                 }
 
+            }
+
+            ProfilePage.DEBUG -> SettingsContent(padding) {
+                DebugSettingsContent()
             }
 
             ProfilePage.APP_MANAGEMENT -> SettingsContent(padding) {

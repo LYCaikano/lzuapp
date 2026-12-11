@@ -966,6 +966,7 @@ class CourseRepository(
     }
 
     suspend fun logout() {
+        li.lyc.lzuapp.net.DebugTls.setEnabled(false)
         // 先使所有尚未提交及排队中的认证失效，再等待在途认证退出认证锁。
         authGeneration.incrementAndGet()
         withContext(NonCancellable) {

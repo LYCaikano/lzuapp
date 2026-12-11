@@ -39,7 +39,7 @@ class LzuSelfService {
     /** SSO 会话：cookie + csrf token（/home 拉取后填充） */
     private class Session(var cookie: String, var csrfParam: String = "_csrf-8800", var csrfToken: String = "")
 
-    // 校内自签证书：仅本类连接使用，host 仍锁定 login.lzu.edu.cn
+    // 保留该站点原有的专用自签证书兼容逻辑，不受全局 SSL 调试开关影响。
     @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
     private val trustAll = object : X509TrustManager {
         override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}

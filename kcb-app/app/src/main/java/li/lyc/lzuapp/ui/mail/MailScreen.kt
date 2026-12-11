@@ -1,5 +1,7 @@
 package li.lyc.lzuapp.ui.mail
 
+import li.lyc.lzuapp.net.DebugWebViewClient
+
 import android.annotation.SuppressLint
 import android.webkit.WebView
 import android.widget.Toast
@@ -715,6 +717,7 @@ private fun MailDetailView(state: MailUiState, vm: MailViewModel) {
                     AndroidView(
                         factory = { ctx ->
                             WebView(ctx).apply {
+                                webViewClient = DebugWebViewClient()
                                 settings.javaScriptEnabled = false
                                 loadDataWithBaseURL(
                                     "https://mail.lzu.edu.cn/coremail/",

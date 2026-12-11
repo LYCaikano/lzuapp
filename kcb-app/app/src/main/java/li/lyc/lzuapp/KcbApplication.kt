@@ -20,6 +20,12 @@ class KcbApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // 默认安全校验；调试模式不持久化，WebView 清理回到主线程执行。
+        li.lyc.lzuapp.net.DebugTls.onDisabled = {
+            android.os.Handler(mainLooper).post {
+                li.lyc.lzuapp.net.DebugWebViewClient.clearDebugSessions()
+            }
+        }
         // osmdroid 初始化：加载配置；UA 设成浏览器 UA（高德瓦片按 UA 防盗链）
         org.osmdroid.config.Configuration.getInstance().apply {
             load(this@KcbApplication, getSharedPreferences("osmdroid", Context.MODE_PRIVATE))

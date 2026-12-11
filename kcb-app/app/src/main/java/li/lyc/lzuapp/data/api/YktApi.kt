@@ -1,5 +1,7 @@
 package li.lyc.lzuapp.data.api
 
+import li.lyc.lzuapp.net.newDebugTlsCall
+
 import android.util.Xml
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -145,7 +147,7 @@ class YktApi(private val client: OkHttpClient = defaultClient()) {
             if (!etToken.isNullOrEmpty()) header("Authorization", etToken)
         }.build()
 
-        client.newCall(request).execute().use { resp ->
+        client.newDebugTlsCall(request).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw YktException("HTTP ${resp.code}")
             // 200 但返回 HTML 错误页等无法解析的情况：统一转业务异常，不把解析栈/乱码抛给上层

@@ -1,5 +1,7 @@
 package li.lyc.lzuapp.ui.dorm
 
+import li.lyc.lzuapp.net.newDebugTlsCall
+
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
@@ -965,7 +967,7 @@ private fun SignPhotoImage(url: String, onRefreshUrl: () -> Unit) {
         failed = false
         val r = withContext(Dispatchers.IO) {
             runCatching {
-                OkHttpClient().newCall(Request.Builder().url(url).build()).execute().use { resp ->
+                OkHttpClient().newDebugTlsCall(Request.Builder().url(url).build()).execute().use { resp ->
                     if (!resp.isSuccessful) null
                     else resp.body?.byteStream()?.use { BitmapFactory.decodeStream(it) }
                 }

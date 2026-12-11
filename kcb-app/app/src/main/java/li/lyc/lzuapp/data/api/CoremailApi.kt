@@ -1,5 +1,7 @@
 package li.lyc.lzuapp.data.api
 
+import li.lyc.lzuapp.net.newDebugTlsCall
+
 import li.lyc.lzuapp.data.api.model.CoremailResponse
 import li.lyc.lzuapp.data.api.model.MailAttrs
 import li.lyc.lzuapp.data.api.model.MailDetail
@@ -118,7 +120,7 @@ class CoremailApi(private val client: OkHttpClient = LzuApi.defaultClient()) {
                     .header("Accept", "text/x-json")
                     .header("X-CM-SERVICE", "PHONE")
                     .build()
-                client.newCall(request).execute().use { resp ->
+                client.newDebugTlsCall(request).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}")
                     val code = Json.parseToJsonElement(text)
@@ -143,7 +145,7 @@ class CoremailApi(private val client: OkHttpClient = LzuApi.defaultClient()) {
                 .header("Accept", "text/x-json")
                 .header("X-CM-SERVICE", "PHONE")
                 .build()
-            client.newCall(request).execute().use { resp ->
+            client.newDebugTlsCall(request).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}")
                 val r = json.decodeFromString<CoremailResponse<T>>(text)

@@ -517,12 +517,13 @@ class ElecActivity : ComponentActivity() {
                     }
                 }
 
+                @SuppressLint("WebViewClientOnReceivedSslError")
                 override fun onReceivedSslError(
                     view: WebView,
                     handler: android.webkit.SslErrorHandler,
                     error: android.net.http.SslError,
                 ) {
-                    // 官方 u2 对 SSL 错误直接 proceed（瑞数防护会换证书链中间跳）
+                    // 保留宿舍电费原有的证书放行，不纳入全局 SSL 调试开关。
                     Log.w(TAG, "onReceivedSslError→proceed: ${error.url} primary=${error.primaryError}")
                     handler.proceed()
                 }

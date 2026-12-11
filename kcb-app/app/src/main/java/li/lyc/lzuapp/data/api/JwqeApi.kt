@@ -1,5 +1,7 @@
 package li.lyc.lzuapp.data.api
 
+import li.lyc.lzuapp.net.newDebugTlsCall
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -169,7 +171,7 @@ class JwqeApi(
                     beforeSend()
                     chain.proceed(chain.request())
                 }.build()
-            transport.newCall(request).execute().use { resp ->
+            transport.newDebugTlsCall(request).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 val envelope = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
                 val businessCode = envelope?.get("code")?.let { runCatching { it.jsonPrimitive.intOrNull }.getOrNull() }
