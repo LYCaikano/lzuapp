@@ -21,8 +21,8 @@ android {
         applicationId = "li.lyc.lzuapp"
         minSdk = 26
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.3.4"
+        versionCode = 13
+        versionName = "0.3.5"
         manifestPlaceholders += mapOf("AMAP_API_KEY" to amapApiKey)
     }
 
