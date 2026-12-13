@@ -21,16 +21,6 @@ data class LoginData(
 )
 
 @Serializable
-data class UserInfoData(
-    val xykh: String? = null,
-    val xm: String? = null,
-    @SerialName("dwmc") val college: String? = null,
-    val yddh: String? = null,
-    val dzxx: String? = null,
-    val rylbm: String? = null,
-)
-
-@Serializable
 data class AccessTokenData(
     @SerialName("tenant_id") val tenantId: Long? = null,
     val uid: String? = null,
@@ -55,24 +45,6 @@ data class XlxxData(
     /** 学期名 */
     val xq: String? = null,
     val zcksxq: String? = null,
-)
-
-@Serializable
-data class XtszXxData(
-    @SerialName("xtsz_id") val xtszId: String? = null,
-    val xykh: String? = null,
-    /** 每周起始日 0 或 6 */
-    val mzqsr: String? = null,
-    val dqz: String? = null,
-    @SerialName("dqz_bs") val dqzBs: Int? = null,
-    /** 节数 */
-    val szjs: String? = null,
-    val xksj: String? = null,
-    val sfbzkc: Int? = null,
-    val ztdx: String? = null,
-    val ztys: String? = null,
-    val gzdx: String? = null,
-    @SerialName("bjtp_url") val bjtpUrl: String? = null,
 )
 
 /**
@@ -120,19 +92,6 @@ data class CourseData(
 data class AddCourseRequest(
     val kclsit: List<CourseData> = emptyList(),
 )
-
-@Serializable
-data class WeekDatesData(
-    val yi: String? = null,
-    val er: String? = null,
-    val san: String? = null,
-    val si: String? = null,
-    val wu: String? = null,
-    val liu: String? = null,
-    val qi: String? = null,
-) {
-    fun toDateList(): List<String> = listOfNotNull(yi, er, san, si, wu, liu, qi)
-}
 
 // ---------- 成绩查询（wdcj 命名空间，认证同课表） ----------
 

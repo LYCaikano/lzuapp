@@ -48,7 +48,7 @@ class JwqeApi(
     companion object {
         const val BASE = "https://jwqe.lzu.edu.cn:8080/api"
 
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+        fun defaultClient(base: OkHttpClient = OkHttpClient()): OkHttpClient = base.newBuilder()
             .retryOnConnectionFailure(false)
             .followRedirects(false)
             .followSslRedirects(false)
@@ -133,7 +133,7 @@ class JwqeApi(
         }
 
     /** 按普通课程、合讲课程或合讲教师选择保存路径；成功只接受业务 code==200 */
-    suspend fun submit(token: String, items: List<EvalSubmitItem>, pjtype: String, beforeSend: () -> Unit = {}) =
+    suspend fun submit(token: String, items: List<EvalSubmitItem>, pjtype: String, beforeSend: (() -> Unit)? = null) =
         withContext(Dispatchers.IO) {
             val path = when (pjtype) {
                 "hjjskc" -> "/xspj/xspj/saveStudentEvaluationComment?a=1"

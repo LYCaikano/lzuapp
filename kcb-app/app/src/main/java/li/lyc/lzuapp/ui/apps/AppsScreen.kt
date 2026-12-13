@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.RateReview
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
@@ -64,7 +65,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -73,6 +73,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import li.lyc.lzuapp.data.AuthStore
+import li.lyc.lzuapp.util.viewModelFactory
 
 /** 应用聚合页：低频功能（评教/查寝/校园网/成绩/电费/邮箱）的卡片入口 */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -89,7 +90,7 @@ fun AppsScreen(
 ) {
     val authState by authStore.state.collectAsStateWithLifecycle(initialValue = null)
     val layoutViewModel: AppsLayoutViewModel = viewModel(
-        factory = AppsLayoutViewModelFactory(authStore),
+        factory = remember(authStore) { viewModelFactory { AppsLayoutViewModel(authStore) } },
     )
     val listState = rememberLazyListState()
     var editing by remember { mutableStateOf(false) }
@@ -446,15 +447,6 @@ private sealed interface AppLayoutRequest {
     data class HideApp(val appId: String) : AppLayoutRequest
 }
 
-private class AppsLayoutViewModelFactory(
-    private val authStore: AuthStore,
-) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return AppsLayoutViewModel(authStore) as T
-    }
-}
-
 private class AppsLayoutViewModel(
     private val authStore: AuthStore,
 ) : ViewModel() {
@@ -488,7 +480,7 @@ private class AppsLayoutViewModel(
 private data class AppPresentation(val icon: ImageVector, val subtitle: String)
 
 private fun appPresentation(id: String) = when (id) {
-    "eval" -> AppPresentation(Icons.Default.School, "期中/期末评教 · 课程评价")
+    "eval" -> AppPresentation(Icons.Default.RateReview, "期中/期末评教 · 课程评价")
     "dorm" -> AppPresentation(Icons.Default.Bedtime, "晚点名签到 · 签到记录")
     "net" -> AppPresentation(Icons.Default.Wifi, "自动登录 · 在线设备管理")
     "grade" -> AppPresentation(Icons.Default.School, "各科成绩 · 学分绩点")

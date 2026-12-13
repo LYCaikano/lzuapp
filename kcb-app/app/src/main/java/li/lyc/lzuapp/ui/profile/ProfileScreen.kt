@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -65,7 +66,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -73,14 +73,15 @@ import li.lyc.lzuapp.BuildConfig
 import li.lyc.lzuapp.R
 import li.lyc.lzuapp.data.AuthStore
 import li.lyc.lzuapp.data.repo.CourseRepository
-import li.lyc.lzuapp.data.repo.FdmRepository
 import li.lyc.lzuapp.data.repo.LoginResult
 import li.lyc.lzuapp.data.repo.SyncResult
 import li.lyc.lzuapp.net.DebugTls
 import li.lyc.lzuapp.theme.ThemeColor
 import li.lyc.lzuapp.theme.ThemeMode
 import li.lyc.lzuapp.ui.apps.AppCatalog
+import li.lyc.lzuapp.ui.common.AppSurfaceCard
 import li.lyc.lzuapp.ui.common.MadeByLyc
+import li.lyc.lzuapp.ui.common.PasswordTextField
 import li.lyc.lzuapp.ui.login.AgreementDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -108,7 +109,6 @@ private enum class ProfilePage(val title: String) {
 fun ProfileScreen(
     authStore: AuthStore,
     repository: CourseRepository,
-    fdmRepository: FdmRepository,
     modifier: Modifier = Modifier,
 ) {
     val auth by authStore.state.collectAsStateWithLifecycle(initialValue = null)
@@ -179,7 +179,7 @@ fun ProfileScreen(
         page = ProfilePage.ACCOUNT
     }
 
-    BackHandler(enabled = page != ProfilePage.HOME) {
+    fun navigateBack() {
         when (page) {
             ProfilePage.REAUTHENTICATION -> closeReauthentication()
             ProfilePage.ACCOUNT -> {
@@ -190,6 +190,8 @@ fun ProfileScreen(
             else -> page = ProfilePage.HOME
         }
     }
+
+    BackHandler(enabled = page != ProfilePage.HOME, onBack = ::navigateBack)
 
     LaunchedEffect(reauthCaptchaCooldown) {
         if (reauthCaptchaCooldown > 0) {
@@ -218,19 +220,7 @@ fun ProfileScreen(
                 title = { Text(page.title) },
                 navigationIcon = {
                     if (page != ProfilePage.HOME) {
-                        IconButton(
-                            onClick = {
-                                when (page) {
-                                    ProfilePage.REAUTHENTICATION -> closeReauthentication()
-                                    ProfilePage.ACCOUNT -> {
-                                        cancelRefresh()
-                                        page = ProfilePage.HOME
-                                    }
-                                    ProfilePage.DEBUG -> page = ProfilePage.OTHER
-                                    else -> page = ProfilePage.HOME
-                                }
-                            },
-                        ) {
+                        IconButton(onClick = ::navigateBack) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                         }
                     }
@@ -320,7 +310,7 @@ fun ProfileScreen(
             }
 
             ProfilePage.ACCOUNT -> SettingsContent(padding) {
-                Card(Modifier.fillMaxWidth()) {
+                AppSurfaceCard {
                     Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
                         Text("账号信息", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(8.dp))
@@ -400,7 +390,7 @@ fun ProfileScreen(
             }
 
             ProfilePage.PERSONALIZATION -> SettingsContent(padding) {
-                Card(Modifier.fillMaxWidth()) {
+                AppSurfaceCard {
                     Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
                         Text("外观", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(16.dp))
@@ -463,7 +453,7 @@ fun ProfileScreen(
                         Text("立即恢复 SSL 证书验证", color = MaterialTheme.colorScheme.error)
                     }
                 }
-                Card(Modifier.fillMaxWidth()) {
+                AppSurfaceCard {
                     Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
                         Text("高德 API key", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                         Spacer(Modifier.height(8.dp))
@@ -471,17 +461,14 @@ fun ProfileScreen(
                             "当前配置",
                             if (auth?.amapApiKey?.isNotBlank() == true) "自定义配置" else "默认配置",
                         )
-                        OutlinedTextField(
+                        PasswordTextField(
                             value = amapApiKeyInput,
                             onValueChange = {
                                 amapApiKeyInput = it
                                 amapKeyMessage = ""
                             },
+                            label = "自定义 API key（可选）",
                             modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                            label = { Text("自定义 API key（可选）") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            singleLine = true,
                         )
                         Row(
                             Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -532,7 +519,7 @@ fun ProfileScreen(
             }
 
             ProfilePage.APP_MANAGEMENT -> SettingsContent(padding) {
-                Card(Modifier.fillMaxWidth()) {
+                AppSurfaceCard {
                     Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
                         val appOrder = AppCatalog.normalizeOrder(auth?.appOrder.orEmpty())
                         val appsById = AppCatalog.entries.associateBy { it.id }
@@ -570,7 +557,7 @@ fun ProfileScreen(
             }
 
             ProfilePage.REAUTHENTICATION -> SettingsContent(padding) {
-                Card(Modifier.fillMaxWidth()) {
+                AppSurfaceCard {
                     Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
                         Text(
                             "仅可验证当前学号，不能借此更换账号。验证成功后才会更新密码和登录状态，失败或取消不影响当前登录。",
@@ -587,7 +574,7 @@ fun ProfileScreen(
                             readOnly = true,
                             enabled = !reauthLoading && !reauthSending,
                         )
-                        OutlinedTextField(
+                        PasswordTextField(
                             value = reauthPassword,
                             onValueChange = {
                                 reauthPassword = it
@@ -599,12 +586,9 @@ fun ProfileScreen(
                                 reauthMessage = ""
                                 reauthError = ""
                             },
-                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                            label = { Text("密码") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            singleLine = true,
+                            label = "密码",
                             enabled = !reauthLoading && !reauthSending,
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                         )
                         if (reauthNeedCaptcha) {
                             Row(
@@ -809,26 +793,26 @@ fun ProfileScreen(
             title = { Text("退出登录") },
             text = { Text("退出后将清除课程缓存、校历、校园卡会话及全部个人数据，仅保留学号用于下次登录预填。确定退出吗？") },
             confirmButton = {
-                TextButton(onClick = {
-                    confirmLogout = false
-                    cancelRefresh()
-                    cancelReauthenticationJob()
-                    refreshError = null
-                    reauthPassword = ""
-                    reauthCaptcha = ""
-                    reauthSessionId = ""
-                    logoutJob = scope.launch {
-                        try {
+                TextButton(
+                    enabled = logoutJob == null,
+                    onClick = {
+                        if (logoutJob != null) return@TextButton
+                        confirmLogout = false
+                        cancelRefresh()
+                        cancelReauthenticationJob()
+                        refreshError = null
+                        reauthPassword = ""
+                        reauthCaptcha = ""
+                        reauthSessionId = ""
+                        logoutJob = scope.launch {
                             try {
-                                fdmRepository.logout()
-                            } finally {
                                 repository.logout()
+                            } finally {
+                                logoutJob = null
                             }
-                        } finally {
-                            logoutJob = null
                         }
-                    }
-                }) {
+                    },
+                ) {
                     Text("退出", color = MaterialTheme.colorScheme.error)
                 }
             },
@@ -848,6 +832,7 @@ private fun SettingsContent(
         modifier = Modifier
             .fillMaxSize()
             .padding(contentPadding)
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

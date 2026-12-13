@@ -1,7 +1,6 @@
 package li.lyc.lzuapp.data.api
 
-import li.lyc.lzuapp.net.newDebugTlsCall
-
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -12,6 +11,8 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import li.lyc.lzuapp.net.newDebugTlsCall
+import li.lyc.lzuapp.util.str
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
@@ -21,6 +22,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -34,7 +36,7 @@ import java.util.concurrent.TimeUnit
  *   -> 网关 getSt(service) 换 ST -> loginSuccess&ticket=ST -> 302 落 MOD_AUTH_CAS。
  * 响应信封 {"code":"0","message":"SUCCESS","datas":{...}}，code 字符串 "0" 为成功。
  */
-class FdmApi {
+class FdmApi(private val baseClient: OkHttpClient = OkHttpClient()) {
 
     companion object {
         const val BASE = "https://fdm.lzu.edu.cn/wec-counselor-attendance-apps"
@@ -81,19 +83,13 @@ class FdmApi {
     private val json = Json { ignoreUnknownKeys = true }
     private val mediaType = "application/json;charset=UTF-8".toMediaType()
 
-    private fun clientBuilder() = OkHttpClient.Builder()
+    private fun clientBuilder() = baseClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
 
-    /** 认证链专用：不跟随重定向（逐步读 Location 与 Set-Cookie） */
-    private val loginClient = clientBuilder()
-        .followRedirects(false).followSslRedirects(false)
-        .cookieJar(jar)
-        .build()
-
-    /** 业务接口专用：3xx 即会话失效（302 回登录页），不跟随 */
-    private val apiClient = clientBuilder()
+    /** 认证链与业务接口共用：不跟随重定向（逐步读 Location/Set-Cookie；业务接口 3xx 即会话失效） */
+    private val sessionClient = clientBuilder()
         .followRedirects(false).followSslRedirects(false)
         .cookieJar(jar)
         .build()
@@ -115,7 +111,7 @@ class FdmApi {
     /** 无重定向 GET，返回 (HTTP code, Location) */
     private fun getNoRedirect(url: String): Pair<Int, String?> {
         val req = Request.Builder().url(url).get().header("User-Agent", UA).build()
-        loginClient.newDebugTlsCall(req).execute().use { resp ->
+        sessionClient.newDebugTlsCall(req).execute().use { resp ->
             return resp.code to resp.header("Location")
         }
     }
@@ -146,12 +142,13 @@ class FdmApi {
             val svc = URLDecoder.decode(svcEncoded, "UTF-8")
             // 3) 网关 getSt 换 ST 票据
             val st = lzuApi.getSt(loginToken, gatewayToken, svc).getOrElse { e ->
-                throw if (e is java.io.IOException) e
+                throw if (e is IOException) e
                 else FdmException("登录状态失效", isAuth = true)
             }
             if (st.isBlank()) throw FdmException("登录状态失效", isAuth = true)
             // 4) loginSuccess&ticket=ST -> 302 入口页?ticket=ST-iap:...（Set-Cookie: CASTGC）
-            val (_, loc4) = getNoRedirect("$svc&ticket=${URLEncoder.encode(st, "UTF-8")}")
+            val sep = if ('?' in svc) '&' else '?'
+            val (_, loc4) = getNoRedirect("$svc${sep}ticket=${URLEncoder.encode(st, "UTF-8")}")
             // 5) 最后一跳回入口页（Set-Cookie: MOD_AUTH_CAS）
             if (!loc4.isNullOrBlank()) getNoRedirect(resolve(svc, loc4))
             if (!jar.has("MOD_AUTH_CAS")) throw FdmException("查寝登录失败")
@@ -162,7 +159,7 @@ class FdmApi {
     var debugSink: ((String) -> Unit)? = null
 
     private fun dbg(msg: String) {
-        android.util.Log.d("FdmApi", msg)
+        Log.d("FdmApi", msg)
         runCatching { debugSink?.invoke(msg) }
     }
 
@@ -183,7 +180,7 @@ class FdmApi {
             .header("Content-Type", "application/json;charset=UTF-8")
             .header("X-Requested-With", "XMLHttpRequest")
             .build()
-        apiClient.newDebugTlsCall(req).execute().use { resp ->
+        sessionClient.newDebugTlsCall(req).execute().use { resp ->
             if (resp.code in 300..399) throw FdmException("登录状态失效", isAuth = true)
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw FdmException("HTTP ${resp.code}")
@@ -232,9 +229,6 @@ class FdmApi {
 
     /** 信封 datas 节点按对象取（缺失时给空对象） */
     private fun JsonObject.datasObj(): JsonObject = this["datas"] as? JsonObject ?: buildJsonObject {}
-
-    private fun JsonObject.str(key: String): String =
-        (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
 
     /** 今日进行中任务 */
     suspend fun runningTasks(): JsonObject =

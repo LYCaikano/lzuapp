@@ -35,7 +35,9 @@ object PhotoDisturb {
         val w = (bmp.width * scale).toInt().coerceAtLeast(32)
         val h = (bmp.height * scale).toInt().coerceAtLeast(32)
         if (w != bmp.width || h != bmp.height) {
-            bmp = Bitmap.createScaledBitmap(bmp, w, h, true)
+            val prev = bmp
+            bmp = Bitmap.createScaledBitmap(prev, w, h, true)
+            if (prev !== src && prev !== bmp) prev.recycle()
         }
 
         // 2. 光度抖动：gamma 0.95~1.05，亮度 ±3（LUT 查表）
@@ -71,12 +73,23 @@ object PhotoDisturb {
             val b = (b0 + common + random.nextGaussian() * inner).toInt().coerceIn(0, 255)
             pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
-        bmp.setPixels(pixels, 0, w, 0, 0, w, h)
 
-        // 4. JPEG 重编码：质量 72~92 随机（EXIF 随重编码自然去除）
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 72 + random.nextInt(21), out)
-        if (bmp !== src) bmp.recycle()
-        return out.toByteArray()
+        // 若目标尺寸与原图一致，createScaledBitmap 可能返回不可变的 src；写像素前确保使用独立可变位图。
+        val target = if (bmp === src || !bmp.isMutable) {
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                if (bmp !== src) bmp.recycle()
+            }
+        } else {
+            bmp
+        }
+        try {
+            target.setPixels(pixels, 0, w, 0, 0, w, h)
+            // 4. JPEG 重编码：质量 72~92 随机（EXIF 随重编码自然去除）
+            val out = ByteArrayOutputStream()
+            target.compress(Bitmap.CompressFormat.JPEG, 72 + random.nextInt(21), out)
+            return out.toByteArray()
+        } finally {
+            if (target !== src) target.recycle()
+        }
     }
 }

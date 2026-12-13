@@ -7,7 +7,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -17,9 +19,9 @@ enum class ThemeMode(val storageValue: String) {
     SYSTEM("system"), LIGHT("light"), DARK("dark");
 
     companion object {
-        // 默认浅色（用户在「设置」里可改为跟随系统/深色）
+        // 默认跟随系统（与 AuthStore 默认值及 KcbTheme 保持一致）
         fun fromStorage(value: String?): ThemeMode =
-            entries.firstOrNull { it.storageValue == value } ?: LIGHT
+            entries.firstOrNull { it.storageValue == value } ?: SYSTEM
     }
 }
 
@@ -268,6 +270,22 @@ private val GrayDark = darkColorScheme(
     outlineVariant = Color(0xFF464749),
 )
 
+fun resolveDarkTheme(mode: ThemeMode, systemDark: Boolean): Boolean = when (mode) {
+    ThemeMode.SYSTEM -> systemDark
+    ThemeMode.LIGHT -> false
+    ThemeMode.DARK -> true
+}
+
+/** 当前 App 实际深浅色状态（包含用户在设置页手动覆盖的情况，避免误用 isSystemInDarkTheme）。 */
+val LocalIsDarkTheme = compositionLocalOf { false }
+
+/** 跨页面共用的语义色（跟随 App 实际深浅色）。 */
+object AppSemanticColors {
+    /** 已签到 / 已评 / 成功状态绿 */
+    val success: Color
+        @Composable get() = if (LocalIsDarkTheme.current) Color(0xFF81C784) else Color(0xFF2E7D32)
+}
+
 fun colorSchemeFor(themeColor: ThemeColor, dark: Boolean): ColorScheme = when (themeColor) {
     ThemeColor.BLUE -> if (dark) BlueDark else BlueLight
     ThemeColor.PINK -> if (dark) PinkDark else PinkLight
@@ -281,11 +299,7 @@ fun KcbTheme(
     themeColor: ThemeColor = ThemeColor.BLUE,
     content: @Composable () -> Unit,
 ) {
-    val darkTheme = when (themeMode) {
-        ThemeMode.SYSTEM -> isSystemInDarkTheme()
-        ThemeMode.LIGHT -> false
-        ThemeMode.DARK -> true
-    }
+    val darkTheme = resolveDarkTheme(themeMode, isSystemInDarkTheme())
 
     // 手动覆盖系统深色时，ComponentActivity 的 enableEdgeToEdge(auto) 只跟随系统 uiMode，
     // 这里按 App 实际主题修正系统栏图标颜色，保证状态栏时间/电量可读。
@@ -299,8 +313,10 @@ fun KcbTheme(
         }
     }
 
-    MaterialTheme(
-        colorScheme = colorSchemeFor(themeColor, darkTheme),
-        content = content,
-    )
+    CompositionLocalProvider(LocalIsDarkTheme provides darkTheme) {
+        MaterialTheme(
+            colorScheme = colorSchemeFor(themeColor, darkTheme),
+            content = content,
+        )
+    }
 }

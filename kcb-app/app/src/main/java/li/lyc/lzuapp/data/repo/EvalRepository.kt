@@ -1,6 +1,13 @@
 package li.lyc.lzuapp.data.repo
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonPrimitive
 import li.lyc.lzuapp.data.AuthStore
+import li.lyc.lzuapp.data.api.EvalRateLimitedException
 import li.lyc.lzuapp.data.api.JwqeApi
 import li.lyc.lzuapp.data.api.LzuApi
 import li.lyc.lzuapp.data.api.model.EvalAnswer
@@ -9,12 +16,9 @@ import li.lyc.lzuapp.data.api.model.EvalQuestion
 import li.lyc.lzuapp.data.api.model.EvalSubmitAnswer
 import li.lyc.lzuapp.data.api.model.EvalSubmitItem
 import li.lyc.lzuapp.data.api.model.EvalTask
-import li.lyc.lzuapp.data.api.model.EvalTeacherRecord
 import li.lyc.lzuapp.data.api.model.EvalTeacherQuery
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.json.JsonPrimitive
+import li.lyc.lzuapp.data.api.model.EvalTeacherRecord
+import java.io.IOException
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.text.SimpleDateFormat
@@ -50,13 +54,13 @@ class EvalRepository(
         val s = authStore.current()
         if (s.jwqeToken.isNotEmpty()) return@withLock Result.success(s.jwqeToken)
         val first = loginLocked()
-        if (first.isSuccess || first.exceptionOrNull() is li.lyc.lzuapp.data.api.EvalRateLimitedException) return@withLock first
+        if (first.isSuccess || first.exceptionOrNull() is EvalRateLimitedException) return@withLock first
         // 首次失败：静默重新登录后重试一次
         val relogin = courseRepo.login(s.username, s.password, expectedSession = s)
         if (relogin !is LoginResult.Success) {
             return@withLock Result.failure(
                 if (relogin is LoginResult.Failed && relogin.reason == SyncFailReason.NETWORK)
-                    java.io.IOException("无网络")
+                    IOException("无网络")
                 else Exception("登录状态失效")
             )
         }
@@ -68,7 +72,7 @@ class EvalRepository(
         val cur = authStore.current()
         if (!cur.isLoggedIn) return Result.failure(Exception("未登录"))
         val st = lzuApi.getStByServiceId(cur.loginToken, cur.gatewayToken, SERVICE_ID).getOrElse {
-            return Result.failure(if (it is java.io.IOException) it else Exception("登录状态失效"))
+            return Result.failure(if (it is IOException) it else Exception("登录状态失效"))
         }
         if (st.isEmpty()) return Result.failure(Exception("登录状态失效"))
         return try {
@@ -95,41 +99,29 @@ class EvalRepository(
         retryOnNetwork: Boolean = true,
         block: suspend (token: String) -> T,
     ): EvalResult<T> {
-        var authRetried = false
-        var networkAttempts = 0
-        val maxNetworkAttempts = if (retryOnNetwork) 3 else 1
-        while (true) {
-            var usedToken: String? = null
-            try {
-                val token = ensureToken().getOrThrow()
-                usedToken = token
-                return EvalResult.Ok(block(token))
-            } catch (e: CancellationException) {
-                // 协程取消（ViewModel 销毁等）必须向上传播，不能转成错误结果继续重试
-                throw e
-            } catch (e: JwqeApi.JwqeException) {
-                if (e.isAuth && !authRetried) {
-                    authRetried = true
-                    tokenMutex.withLock {
-                        // 只清自己这次用的 token：并发场景下别把别协程刚换的新 token 顶掉
-                        if (usedToken == null || authStore.current().jwqeToken == usedToken) {
-                            authStore.clearJwqeToken()
-                        }
+        var usedToken: String? = null
+        return executeWithRetry(
+            retryOnNetwork = retryOnNetwork,
+            isAuthError = { it is JwqeApi.JwqeException && it.isAuth },
+            onAuthError = {
+                tokenMutex.withLock {
+                    // 只清自己这次用的 token：并发场景下别把别协程刚换的新 token 顶掉
+                    if (usedToken == null || authStore.current().jwqeToken == usedToken) {
+                        authStore.clearJwqeToken()
                     }
-                    continue
                 }
-                return EvalResult.Err(e.message ?: "操作失败")
-            } catch (e: java.io.IOException) {
-                networkAttempts++
-                if (networkAttempts < maxNetworkAttempts) {
-                    kotlinx.coroutines.delay(500)
-                    continue
-                }
-                return EvalResult.Err("无网络", SyncFailReason.NETWORK)
-            } catch (e: Exception) {
-                return EvalResult.Err(e.message ?: "操作失败")
-            }
-        }
+            },
+        ) {
+            val token = ensureToken().getOrThrow()
+            usedToken = token
+            block(token)
+        }.fold(
+            onSuccess = { EvalResult.Ok(it) },
+            onFailure = { e ->
+                if (e is IOException) EvalResult.Err("无网络", SyncFailReason.NETWORK)
+                else EvalResult.Err(e.message ?: "操作失败")
+            },
+        )
     }
 
     /** 评教任务列表（pjfs="排名打分" 的任务暂不支持，字段保留供 UI 提示） */
@@ -186,13 +178,13 @@ class EvalRepository(
         withEvalRetry { jwqeApi.getAnswers(it, pjjgid) }
 
     override suspend fun wasBatchAttempted(task: EvalTask, course: EvalCourse): Boolean =
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             safety.attempted(authStore.current().username, task.taskid, course)
         }
 
     /** Manual and batch submissions share the same preflight/transport journal. */
     override suspend fun submit(course: EvalCourse, item: EvalSubmitItem, batch: Boolean): EvalResult<Unit> =
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
             try {
                 val key = safety.submissionKey(authStore.current().username, item.taskid, course)
                 safety.journal.submit(key, repeatConfirmed = !batch) { beforeSend ->

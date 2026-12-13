@@ -2,12 +2,6 @@ package li.lyc.lzuapp.ui.addcourse
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import li.lyc.lzuapp.data.db.CourseEntity
-import li.lyc.lzuapp.data.repo.CourseRepository
-import li.lyc.lzuapp.data.repo.SyncResult
-import li.lyc.lzuapp.ui.schedule.SLOT_LABELS
-import li.lyc.lzuapp.ui.schedule.parseColor
-import li.lyc.lzuapp.ui.schedule.sectionRange
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -15,6 +9,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import li.lyc.lzuapp.data.db.CourseEntity
+import li.lyc.lzuapp.data.repo.CourseRepository
+import li.lyc.lzuapp.data.repo.SyncResult
+import li.lyc.lzuapp.ui.schedule.SLOT_LABELS
+import li.lyc.lzuapp.ui.schedule.parseColor
+import li.lyc.lzuapp.ui.schedule.sectionRange
+import li.lyc.lzuapp.util.ActionCooldown
+import li.lyc.lzuapp.util.parseWeekSet
 import kotlin.math.roundToInt
 
 data class CourseFormState(
@@ -60,7 +62,7 @@ class AddCourseViewModel(private val repo: CourseRepository) : ViewModel() {
     val savedEvents: SharedFlow<Unit> = _savedEvents.asSharedFlow()
 
     /** 500ms 静默冷却：防连点导致重复提交（校验通过后才记录，见 save()） */
-    private var lastSaveAt = 0L
+    private val saveCooldown = ActionCooldown()
 
     /** 表单世代：reset/load 自增。旧保存协程完成时世代已变，只落库、不再触碰新表单状态 */
     private var generation = 0
@@ -89,7 +91,7 @@ class AddCourseViewModel(private val repo: CourseRepository) : ViewModel() {
             dayOfWeek = edit.skxql,
             startSection = start,
             endSection = end,
-            weeks = edit.week.split(",").mapNotNull { it.toIntOrNull() }.toSet(),
+            weeks = parseWeekSet(edit.week),
             // rgb()/rgba() 等非 # 格式统一转成 #RRGGBB 再匹配色板，无法解析回退默认色
             color = edit.color?.let { colorToHex(it) } ?: "#66BB6A",
             editingKch = edit.kch,
@@ -140,9 +142,7 @@ class AddCourseViewModel(private val repo: CourseRepository) : ViewModel() {
         if (s.location.isBlank()) { _uiState.value = s.copy(error = "请输入教室号"); return }
         if (s.weeks.isEmpty()) { _uiState.value = s.copy(error = "请选择上课周次"); return }
         // 冷却记录放在所有校验通过之后：校验失败不占用冷却，修正后可立即重试
-        val now = System.currentTimeMillis()
-        if (now - lastSaveAt < 500) return
-        lastSaveAt = now
+        if (!saveCooldown.tryAcquire()) return
 
         val entity = CourseEntity(
             kch = s.editingKch.orEmpty(),

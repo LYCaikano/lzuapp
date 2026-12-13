@@ -33,14 +33,4 @@ object LzuCrypto {
         while (end > 0 && plain[end - 1] == 0.toByte()) end--
         return String(plain, 0, end, Charsets.UTF_8)
     }
-
-    private fun ByteArray.toHexString(): String = joinToString("") { "%02x".format(it) }
-
-    private fun String.fromHexString(): ByteArray {
-        val result = ByteArray(length / 2)
-        for (i in result.indices) {
-            result[i] = substring(i * 2, i * 2 + 2).toInt(16).toByte()
-        }
-        return result
-    }
 }

@@ -4,36 +4,84 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import kotlinx.serialization.encodeToString
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import li.lyc.lzuapp.util.parseCsvList
+import li.lyc.lzuapp.util.parseCsvSet
 import java.security.KeyStore
+import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 private val Context.dataStore by preferencesDataStore(name = "auth")
 
+/** 纯 JVM AES-256-GCM 编解码器（信封加密数据层，不走 Keystore Binder IPC）。 */
+internal object EnvelopeCodec {
+    private const val GCM_IV_LEN = 12
+    private const val GCM_TAG_LEN = 16
+    private const val GCM_TAG_BITS = 128
+    private val random = SecureRandom()
+
+    fun generateDek(): SecretKey {
+        val raw = ByteArray(32).also(random::nextBytes)
+        return SecretKeySpec(raw, "AES")
+    }
+
+    fun encrypt(plain: ByteArray, key: SecretKey): ByteArray {
+        val iv = ByteArray(GCM_IV_LEN).also(random::nextBytes)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+        return iv + cipher.doFinal(plain)
+    }
+
+    fun decrypt(ivAndCiphertext: ByteArray, key: SecretKey): ByteArray {
+        require(ivAndCiphertext.size >= GCM_IV_LEN + GCM_TAG_LEN) { "GCM ciphertext is too short" }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            key,
+            GCMParameterSpec(GCM_TAG_BITS, ivAndCiphertext, 0, GCM_IV_LEN),
+        )
+        return cipher.doFinal(ivAndCiphertext, GCM_IV_LEN, ivAndCiphertext.size - GCM_IV_LEN)
+    }
+}
+
 /**
- * 敏感字段 at-rest 加密：Android Keystore AES/GCM（密钥不可导出）。
- * 密文格式 "v1:" + Base64(iv(12B) + cipher)。无前缀的历史明文按原样读出（向后兼容），
- * 由 migrateEncryption() 或下次写入时升级为密文。
+ * 敏感字段 at-rest 信封加密：
+ * - KEK：Android Keystore AES-256-GCM 硬件密钥（不可导出），仅用于包裹/解包一次 256 位随机 DEK（"k1:"）
+ * - DEK：纯软件 AES-256-GCM 密钥（"v2:"），每个进程冷启动只需 1 次 Keystore IPC 解包 DEK，
+ *   后续 14+ 字段全部在内存中亚毫秒级加解密，彻底消除冷启动逐字段 Keystore IPC 卡顿。
+ * - 向后兼容："v1:"（旧版逐字段 Keystore 密文）与无前缀历史明文均可无缝读取，
+ *   并在后台由 migrateEncryption() 一次性升级为 "v2:"。
  */
 private object CryptoBox {
     private const val KEY_ALIAS = "lzu_auth_key"
-    private const val PREFIX = "v1:"
+    private const val V1_PREFIX = "v1:"
+    private const val V2_PREFIX = "v2:"
+    private const val WRAP_PREFIX = "k1:"
 
     // Keystore load/getEntry 是 IPC 调用，开销大；SecretKey 句柄可安全复用，只初始化一次
-    private val secretKey: SecretKey by lazy {
+    private val kek: SecretKey by lazy {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey ?: run {
             val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
@@ -50,59 +98,156 @@ private object CryptoBox {
         }
     }
 
-    /**
-     * 解密结果记忆化：Cipher.init 走 Keystore IPC（数 ms 级），DataStore 每次发射要解 9 个字段，
-     * 不解缓存会在主线程造成明显卡顿。密文→明文是纯函数，按密文缓存安全。
-     */
-    private val decCache = java.util.concurrent.ConcurrentHashMap<String, String>(32)
+    private val dekLock = Any()
+    @Volatile private var cachedWrappedDek: String? = null
+    @Volatile private var cachedDek: SecretKey? = null
 
-    fun enc(plain: String): String {
+    /** 解密结果记忆化：密文→明文是纯函数，按密文缓存避免重复解密。 */
+    private val decCache = ConcurrentHashMap<String, String>(32)
+
+    /** 退出登录时清空解密缓存与内存 DEK，避免凭据滞留内存。 */
+    fun clearCache() {
+        decCache.clear()
+        synchronized(dekLock) {
+            cachedWrappedDek = null
+            cachedDek = null
+        }
+    }
+
+    fun isV2(stored: String?): Boolean = stored.isNullOrEmpty() || stored.startsWith(V2_PREFIX)
+
+    fun hasValidWrappedDek(wrappedDek: String?): Boolean =
+        !wrappedDek.isNullOrEmpty() && wrappedDek.startsWith(WRAP_PREFIX)
+
+    /** 使用 AndroidKeyStore KEK 解包进程级 DEK（每进程仅 1 次 Keystore IPC）。 */
+    fun resolveDek(wrappedDek: String?): SecretKey? {
+        if (!hasValidWrappedDek(wrappedDek)) return null
+        val target = wrappedDek!!
+        if (cachedWrappedDek == target) cachedDek?.let { return it }
+        return synchronized(dekLock) {
+            if (cachedWrappedDek == target) cachedDek?.let { return it }
+            try {
+                val rawDek = decryptBytesWithKek(target.removePrefix(WRAP_PREFIX))
+                require(rawDek.size == 32) { "DEK length mismatch" }
+                val key = SecretKeySpec(rawDek, "AES")
+                cachedWrappedDek = target
+                cachedDek = key
+                key
+            } catch (e: Exception) {
+                android.util.Log.e("CryptoBox", "unwrap DEK failed", e)
+                null
+            }
+        }
+    }
+
+    /** 生成新的随机 256 位 DEK 并使用 AndroidKeyStore KEK 加密包裹。 */
+    fun createWrappedDek(): Pair<String, SecretKey> = synchronized(dekLock) {
+        try {
+            val dek = EnvelopeCodec.generateDek()
+            val wrapped = WRAP_PREFIX + encryptBytesWithKek(dek.encoded)
+            cachedWrappedDek = wrapped
+            cachedDek = dek
+            wrapped to dek
+        } catch (e: Exception) {
+            android.util.Log.e("CryptoBox", "wrap DEK failed", e)
+            throw IllegalStateException("敏感信息加密失败，未写入存储", e)
+        }
+    }
+
+    private fun encryptBytesWithKek(plain: ByteArray): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, kek)
+        return Base64.encodeToString(cipher.iv + cipher.doFinal(plain), Base64.NO_WRAP)
+    }
+
+    private fun decryptBytesWithKek(b64: String): ByteArray {
+        val raw = Base64.decode(b64, Base64.NO_WRAP)
+        require(raw.size >= 28) { "GCM ciphertext is too short" }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, kek, GCMParameterSpec(128, raw, 0, 12))
+        return cipher.doFinal(raw, 12, raw.size - 12)
+    }
+
+    fun enc(plain: String, dek: SecretKey): String {
         if (plain.isEmpty()) return plain
         return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
-            Base64.encodeToString(cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
-                .let { PREFIX + it }
+            val cipherBytes = EnvelopeCodec.encrypt(plain.toByteArray(Charsets.UTF_8), dek)
+            V2_PREFIX + Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
         } catch (e: Exception) {
             android.util.Log.e("CryptoBox", "enc failed", e)
             throw IllegalStateException("敏感信息加密失败，未写入存储", e)
         }
     }
 
-    private fun decrypt(stored: String): String {
+    private fun decryptV2Strict(stored: String, dek: SecretKey): String {
         decCache[stored]?.let { return it }
-        val raw = Base64.decode(stored.removePrefix(PREFIX), Base64.NO_WRAP)
-        require(raw.size >= 28) { "GCM ciphertext is too short" }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, raw, 0, 12))
-        val plain = String(cipher.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8)
-        if (decCache.size > 256) decCache.clear() // 简单防膨胀（密钥不变，清了只是重算）
-        decCache[stored] = plain
+        val raw = Base64.decode(stored.removePrefix(V2_PREFIX), Base64.NO_WRAP)
+        val plain = String(EnvelopeCodec.decrypt(raw, dek), Charsets.UTF_8)
+        cachePlain(stored, plain)
         return plain
     }
 
-    fun dec(stored: String): String {
-        if (!stored.startsWith(PREFIX)) return stored
-        return try {
-            decrypt(stored)
-        } catch (e: Exception) {
-            // 解密失败（暂时性 Keystore 故障）不缓存空值，避免把"未登录"状态固化
-            android.util.Log.e("CryptoBox", "dec failed", e)
-            ""
+    private fun decryptV1Strict(stored: String): String {
+        decCache[stored]?.let { return it }
+        val plain = String(decryptBytesWithKek(stored.removePrefix(V1_PREFIX)), Charsets.UTF_8)
+        cachePlain(stored, plain)
+        return plain
+    }
+
+    private fun cachePlain(stored: String, plain: String) {
+        if (decCache.size > 256) decCache.clear()
+        decCache[stored] = plain
+    }
+
+    fun dec(stored: String, dek: SecretKey?): String {
+        if (stored.isEmpty()) return ""
+        decCache[stored]?.let { return it }
+        return when {
+            stored.startsWith(V2_PREFIX) -> {
+                val key = dek ?: return ""
+                try {
+                    decryptV2Strict(stored, key)
+                } catch (e: Exception) {
+                    // 解密失败（暂时性故障）不缓存空值，避免把"未登录"状态固化
+                    android.util.Log.e("CryptoBox", "dec v2 failed", e)
+                    ""
+                }
+            }
+            stored.startsWith(V1_PREFIX) -> {
+                try {
+                    decryptV1Strict(stored)
+                } catch (e: Exception) {
+                    android.util.Log.e("CryptoBox", "dec v1 failed", e)
+                    ""
+                }
+            }
+            else -> stored
         }
     }
 
-    fun migrate(stored: String): String {
+    fun migrate(stored: String, dek: SecretKey): String {
         if (stored.isEmpty()) return stored
-        if (!stored.startsWith(PREFIX)) return enc(stored)
-        return try {
-            decrypt(stored)
-            stored
-        } catch (e: javax.crypto.BadPaddingException) {
-            // 旧版本曾把以 v1: 开头的明文原样落盘；认证失败时按原始明文重新加密
-            enc(stored)
-        } catch (e: IllegalArgumentException) {
-            enc(stored)
+        return when {
+            stored.startsWith(V2_PREFIX) -> try {
+                decryptV2Strict(stored, dek)
+                stored
+            } catch (_: BadPaddingException) {
+                enc(stored, dek)
+            } catch (_: IllegalArgumentException) {
+                enc(stored, dek)
+            }
+            stored.startsWith(V1_PREFIX) -> {
+                val plain = try {
+                    decryptV1Strict(stored)
+                } catch (_: BadPaddingException) {
+                    // 旧版本曾把以 v1: 开头的明文原样落盘；认证失败时按原始明文重新加密
+                    stored
+                } catch (_: IllegalArgumentException) {
+                    stored
+                }
+                enc(plain, dek)
+            }
+            else -> enc(stored, dek)
         }
     }
 }
@@ -125,7 +270,6 @@ class AuthStore(private val context: Context) {
         private val KEY_XYKH = stringPreferencesKey("xykh")
         private val KEY_LAST_SYNC = longPreferencesKey("last_sync")
         private val KEY_SKIP_CAPTCHA = stringPreferencesKey("session_id")
-        private val KEY_SHOW_NOON_CLASSES = booleanPreferencesKey("show_noon_classes")
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_THEME_COLOR = stringPreferencesKey("theme_color")
         private val KEY_ET_TOKEN = stringPreferencesKey("et_token")
@@ -149,6 +293,15 @@ class AuthStore(private val context: Context) {
         private val KEY_AMAP_API_KEY = stringPreferencesKey("amap_api_key")
         private val KEY_APP_ORDER = stringPreferencesKey("app_order")
         private val KEY_HIDDEN_APPS = stringPreferencesKey("hidden_apps")
+        // 信封加密：Keystore KEK 包裹的 256 位随机 DEK
+        private val KEY_WRAPPED_DEK = stringPreferencesKey("crypto_wrapped_dek")
+
+        private val ENCRYPTED_KEYS = listOf(
+            KEY_PASSWORD, KEY_LOGIN_TOKEN, KEY_GATEWAY_TOKEN, KEY_ACCESS_TOKEN,
+            KEY_USER_NAME, KEY_COLLEGE, KEY_XYKH, KEY_ET_TOKEN, KEY_YKT_ACC_NUM,
+            KEY_YKT_CARD_ACC_NUM, KEY_YKT_ACC_NAME, KEY_NET_PASSWORD, KEY_JWQE_TOKEN,
+            KEY_AMAP_API_KEY,
+        )
     }
 
     /** 校园网账户（type = campus / study，见 NetRepository.AccountType.storage） */
@@ -157,9 +310,12 @@ class AuthStore(private val context: Context) {
         val username: String = "",
         val password: String = "",
         val type: String = "campus",
-    )
+    ) {
+        override fun toString(): String =
+            "NetAccount(id=$id, username=$username, password=<redacted>, type=$type)"
+    }
 
-    @kotlinx.serialization.Serializable
+    @Serializable
     private data class NetAccountJson(
         val id: String = "",
         val username: String = "",
@@ -167,7 +323,7 @@ class AuthStore(private val context: Context) {
         val type: String = "campus",
     )
 
-    private val netAccountJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+    private val netAccountJson = Json { ignoreUnknownKeys = true }
 
     data class UserInfoSnapshot(
         val userName: String,
@@ -188,11 +344,9 @@ class AuthStore(private val context: Context) {
         val xykh: String = "",
         val lastSync: Long = 0L,
         val sessionId: String = "",
-        /** 是否显示午1/午2（13、14 节） */
-        val showNoonClasses: Boolean = false,
         /** 主题模式（system/light/dark，见 theme.ThemeMode） */
         val themeMode: String = "system",
-        /** 主题配色（blue/pink/gray，见 theme.ThemeColor） */
+        /** 主题配色（blue/pink/green/gray，见 theme.ThemeColor） */
         val themeColor: String = "blue",
         /** 校园卡 etToken（JWT，约 1 天有效）与到期时间 */
         val etToken: String = "",
@@ -232,61 +386,91 @@ class AuthStore(private val context: Context) {
                 ?: netAccounts.firstOrNull { it.username.isNotBlank() }
                 ?: if (netUsername.isNotBlank()) NetAccount("legacy", netUsername, netPassword, netAccountType)
                 else null
+
+        override fun toString(): String =
+            "AuthState(username=$username, isLoggedIn=$isLoggedIn, themeMode=$themeMode, themeColor=$themeColor)"
     }
 
     val state: Flow<AuthState> = context.dataStore.data.map { p ->
+        val dek = CryptoBox.resolveDek(p[KEY_WRAPPED_DEK])
         AuthState(
             username = p[KEY_USERNAME].orEmpty(),
-            password = CryptoBox.dec(p[KEY_PASSWORD].orEmpty()),
+            password = CryptoBox.dec(p[KEY_PASSWORD].orEmpty(), dek),
             deviceId = p[KEY_DEVICE_ID].orEmpty(),
-            loginToken = CryptoBox.dec(p[KEY_LOGIN_TOKEN].orEmpty()),
-            gatewayToken = CryptoBox.dec(p[KEY_GATEWAY_TOKEN].orEmpty()),
-            accessToken = CryptoBox.dec(p[KEY_ACCESS_TOKEN].orEmpty()),
+            loginToken = CryptoBox.dec(p[KEY_LOGIN_TOKEN].orEmpty(), dek),
+            gatewayToken = CryptoBox.dec(p[KEY_GATEWAY_TOKEN].orEmpty(), dek),
+            accessToken = CryptoBox.dec(p[KEY_ACCESS_TOKEN].orEmpty(), dek),
             accessExpiry = p[KEY_ACCESS_EXPIRY] ?: 0L,
-            userName = CryptoBox.dec(p[KEY_USER_NAME].orEmpty()),
-            college = CryptoBox.dec(p[KEY_COLLEGE].orEmpty()),
-            xykh = CryptoBox.dec(p[KEY_XYKH].orEmpty()),
+            userName = CryptoBox.dec(p[KEY_USER_NAME].orEmpty(), dek),
+            college = CryptoBox.dec(p[KEY_COLLEGE].orEmpty(), dek),
+            xykh = CryptoBox.dec(p[KEY_XYKH].orEmpty(), dek),
             lastSync = p[KEY_LAST_SYNC] ?: 0L,
             sessionId = p[KEY_SKIP_CAPTCHA].orEmpty(),
-            showNoonClasses = p[KEY_SHOW_NOON_CLASSES] ?: false,
             themeMode = p[KEY_THEME_MODE] ?: "system",
             themeColor = p[KEY_THEME_COLOR] ?: "blue",
-            etToken = CryptoBox.dec(p[KEY_ET_TOKEN].orEmpty()),
+            etToken = CryptoBox.dec(p[KEY_ET_TOKEN].orEmpty(), dek),
             etExpiry = p[KEY_ET_EXPIRY] ?: 0L,
-            jwqeToken = CryptoBox.dec(p[KEY_JWQE_TOKEN].orEmpty()),
-            yktAccNum = p[KEY_YKT_ACC_NUM].orEmpty(),
+            jwqeToken = CryptoBox.dec(p[KEY_JWQE_TOKEN].orEmpty(), dek),
+            yktAccNum = CryptoBox.dec(p[KEY_YKT_ACC_NUM].orEmpty(), dek),
             yktEpid = p[KEY_YKT_EPID].orEmpty(),
-            yktCardAccNum = p[KEY_YKT_CARD_ACC_NUM].orEmpty(),
-            yktAccName = CryptoBox.dec(p[KEY_YKT_ACC_NAME].orEmpty()),
+            yktCardAccNum = CryptoBox.dec(p[KEY_YKT_CARD_ACC_NUM].orEmpty(), dek),
+            yktAccName = CryptoBox.dec(p[KEY_YKT_ACC_NAME].orEmpty(), dek),
             netUsername = p[KEY_NET_USERNAME].orEmpty(),
-            netPassword = CryptoBox.dec(p[KEY_NET_PASSWORD].orEmpty()),
+            netPassword = CryptoBox.dec(p[KEY_NET_PASSWORD].orEmpty(), dek),
             netAccountType = p[KEY_NET_ACCOUNT_TYPE] ?: "campus",
             netAutoLogin = p[KEY_NET_AUTO_LOGIN] ?: false,
             netAccounts = runCatching {
                 netAccountJson.decodeFromString<List<NetAccountJson>>(p[KEY_NET_ACCOUNTS].orEmpty())
-                    .map { NetAccount(it.id, it.username, CryptoBox.dec(it.password), it.type) }
+                    .map { NetAccount(it.id, it.username, CryptoBox.dec(it.password, dek), it.type) }
             }.getOrElse { emptyList() },
             netActiveId = p[KEY_NET_ACTIVE].orEmpty(),
             agreementUser = p[KEY_AGREEMENT_USER].orEmpty(),
-            amapApiKey = CryptoBox.dec(p[KEY_AMAP_API_KEY].orEmpty()),
-            appOrder = p[KEY_APP_ORDER].orEmpty().split(',').filter { it.isNotEmpty() },
-            hiddenApps = p[KEY_HIDDEN_APPS].orEmpty().split(',').filterTo(mutableSetOf()) { it.isNotEmpty() },
+            amapApiKey = CryptoBox.dec(p[KEY_AMAP_API_KEY].orEmpty(), dek),
+            appOrder = parseCsvList(p[KEY_APP_ORDER]),
+            hiddenApps = parseCsvSet(p[KEY_HIDDEN_APPS]),
         )
-    }.flowOn(kotlinx.coroutines.Dispatchers.Default) // 解密/映射不占用主线程
+    }.flowOn(Dispatchers.Default) // 解密/映射不占用主线程
 
-    /** 保存校园卡 etToken（默认 23 小时有效，实际 JWT 约 1 天） */
-    suspend fun saveEtToken(token: String, accNum: String, expectedLoginToken: String): Boolean {
+    /** 在同一事务内获取或初始化信封 DEK，保证密文与 KEY_WRAPPED_DEK 原子落盘。 */
+    private fun ensureDek(p: MutablePreferences): SecretKey {
+        CryptoBox.resolveDek(p[KEY_WRAPPED_DEK])?.let { return it }
+        val (wrapped, dek) = CryptoBox.createWrappedDek()
+        p[KEY_WRAPPED_DEK] = wrapped
+        return dek
+    }
+
+    /** 含加解密操作的 DataStore 写入统一在后台线程执行，杜绝 Keystore IPC 阻塞主线程。 */
+    private suspend fun editWithCrypto(block: (MutablePreferences, SecretKey) -> Unit) {
+        withContext(Dispatchers.Default) {
+            context.dataStore.edit { p ->
+                block(p, ensureDek(p))
+            }
+        }
+    }
+
+    /** 仅当当前 loginToken 仍与 [expectedLoginToken] 一致时才写入，防止退出/换号后旧请求落盘。 */
+    private suspend fun editIfSessionMatches(
+        expectedLoginToken: String,
+        block: (MutablePreferences, SecretKey) -> Unit,
+    ): Boolean = withContext(Dispatchers.Default) {
         var saved = false
         context.dataStore.edit { p ->
-            val currentLoginToken = CryptoBox.dec(p[KEY_LOGIN_TOKEN].orEmpty())
+            val currentDek = CryptoBox.resolveDek(p[KEY_WRAPPED_DEK])
+            val currentLoginToken = CryptoBox.dec(p[KEY_LOGIN_TOKEN].orEmpty(), currentDek)
             if (currentLoginToken.isEmpty() || currentLoginToken != expectedLoginToken) return@edit
-            p[KEY_ET_TOKEN] = CryptoBox.enc(token)
-            p[KEY_ET_EXPIRY] = System.currentTimeMillis() + 23 * 3600_000L
-            p[KEY_YKT_ACC_NUM] = accNum
+            block(p, currentDek ?: ensureDek(p))
             saved = true
         }
-        return saved
+        saved
     }
+
+    /** 保存校园卡 etToken（默认 23 小时有效，实际 JWT 约 1 天） */
+    suspend fun saveEtToken(token: String, accNum: String, expectedLoginToken: String): Boolean =
+        editIfSessionMatches(expectedLoginToken) { p, dek ->
+            p[KEY_ET_TOKEN] = CryptoBox.enc(token, dek)
+            p[KEY_ET_EXPIRY] = System.currentTimeMillis() + 23 * 3600_000L
+            p[KEY_YKT_ACC_NUM] = CryptoBox.enc(accNum, dek)
+        }
 
     /** 保存校园卡账户缓存（EPID/主卡卡号/姓名） */
     suspend fun saveYktAccount(
@@ -294,17 +478,10 @@ class AuthStore(private val context: Context) {
         cardAccNum: String,
         accName: String,
         expectedLoginToken: String,
-    ): Boolean {
-        var saved = false
-        context.dataStore.edit { p ->
-            val currentLoginToken = CryptoBox.dec(p[KEY_LOGIN_TOKEN].orEmpty())
-            if (currentLoginToken.isEmpty() || currentLoginToken != expectedLoginToken) return@edit
-            p[KEY_YKT_EPID] = epid
-            p[KEY_YKT_CARD_ACC_NUM] = cardAccNum
-            p[KEY_YKT_ACC_NAME] = CryptoBox.enc(accName)
-            saved = true
-        }
-        return saved
+    ): Boolean = editIfSessionMatches(expectedLoginToken) { p, dek ->
+        p[KEY_YKT_EPID] = epid
+        p[KEY_YKT_CARD_ACC_NUM] = CryptoBox.enc(cardAccNum, dek)
+        p[KEY_YKT_ACC_NAME] = CryptoBox.enc(accName, dek)
     }
 
     /** 清除校园卡 token（失效时强制重换） */
@@ -316,16 +493,10 @@ class AuthStore(private val context: Context) {
     }
 
     /** 保存评教（jwqe）accessToken */
-    suspend fun saveJwqeToken(token: String, expectedLoginToken: String): Boolean {
-        var saved = false
-        context.dataStore.edit { p ->
-            val currentLoginToken = CryptoBox.dec(p[KEY_LOGIN_TOKEN].orEmpty())
-            if (currentLoginToken.isEmpty() || currentLoginToken != expectedLoginToken) return@edit
-            p[KEY_JWQE_TOKEN] = CryptoBox.enc(token)
-            saved = true
+    suspend fun saveJwqeToken(token: String, expectedLoginToken: String): Boolean =
+        editIfSessionMatches(expectedLoginToken) { p, dek ->
+            p[KEY_JWQE_TOKEN] = CryptoBox.enc(token, dek)
         }
-        return saved
-    }
 
     /** 清除评教 token（授权失效时强制重新 doLogin） */
     suspend fun clearJwqeToken() {
@@ -339,16 +510,10 @@ class AuthStore(private val context: Context) {
 
     suspend fun saveAmapApiKey(value: String) {
         val key = value.trim()
-        context.dataStore.edit { p ->
-            if (key.isEmpty()) p.remove(KEY_AMAP_API_KEY)
-            else p[KEY_AMAP_API_KEY] = CryptoBox.enc(key)
-        }
-    }
-
-    suspend fun saveAppLayout(order: List<String>, hidden: Set<String>) {
-        context.dataStore.edit { p ->
-            p[KEY_APP_ORDER] = order.joinToString(",")
-            p[KEY_HIDDEN_APPS] = hidden.joinToString(",")
+        if (key.isEmpty()) {
+            context.dataStore.edit { p -> p.remove(KEY_AMAP_API_KEY) }
+        } else {
+            editWithCrypto { p, dek -> p[KEY_AMAP_API_KEY] = CryptoBox.enc(key, dek) }
         }
     }
 
@@ -358,20 +523,12 @@ class AuthStore(private val context: Context) {
         }
     }
 
-    suspend fun hideApp(appId: String) {
-        require(appId.isNotBlank())
-        context.dataStore.edit { p ->
-            val hidden = p[KEY_HIDDEN_APPS].orEmpty().split(',')
-                .filterTo(mutableSetOf()) { it.isNotEmpty() }
-            p[KEY_HIDDEN_APPS] = (hidden + appId).sorted().joinToString(",")
-        }
-    }
+    suspend fun hideApp(appId: String) = setAppVisibility(appId, visible = false)
 
     suspend fun setAppVisibility(appId: String, visible: Boolean) {
         require(appId.isNotBlank())
         context.dataStore.edit { p ->
-            val hidden = p[KEY_HIDDEN_APPS].orEmpty().split(',')
-                .filterTo(mutableSetOf()) { it.isNotEmpty() }
+            val hidden = parseCsvSet(p[KEY_HIDDEN_APPS])
             val updated = if (visible) hidden - appId else hidden + appId
             p[KEY_HIDDEN_APPS] = updated.sorted().joinToString(",")
         }
@@ -379,28 +536,16 @@ class AuthStore(private val context: Context) {
 
     suspend fun restoreAllApps() {
         context.dataStore.edit { p ->
-            val hidden = p[KEY_HIDDEN_APPS].orEmpty().split(',')
-                .filterTo(mutableSetOf()) { it.isNotEmpty() }
-            if (hidden.isNotEmpty()) p.remove(KEY_HIDDEN_APPS)
-        }
-    }
-
-    /** 保存校园网上网账号凭据（密码加密落盘） */
-    suspend fun saveNetCredentials(username: String, password: String, accountType: String) {
-        context.dataStore.edit { p ->
-            p[KEY_NET_USERNAME] = username
-            p[KEY_NET_PASSWORD] = CryptoBox.enc(password)
-            p[KEY_NET_ACCOUNT_TYPE] = accountType
+            if (parseCsvSet(p[KEY_HIDDEN_APPS]).isNotEmpty()) p.remove(KEY_HIDDEN_APPS)
         }
     }
 
     /** 保存校园网多账户列表与当前账户（密码逐个加密进 JSON） */
     suspend fun saveNetAccounts(accounts: List<NetAccount>, activeId: String) {
-        val json = netAccountJson.encodeToString(
-            accounts.map { NetAccountJson(it.id, it.username, CryptoBox.enc(it.password), it.type) },
-        )
-        context.dataStore.edit { p ->
-            p[KEY_NET_ACCOUNTS] = json
+        editWithCrypto { p, dek ->
+            p[KEY_NET_ACCOUNTS] = netAccountJson.encodeToString(
+                accounts.map { NetAccountJson(it.id, it.username, CryptoBox.enc(it.password, dek), it.type) },
+            )
             p[KEY_NET_ACTIVE] = activeId
         }
     }
@@ -409,14 +554,20 @@ class AuthStore(private val context: Context) {
      * 旧单账户字段一次性迁移为多账户列表（幂等）。
      * 迁移成功后清空旧字段：防止列表里删掉该账户后被 activeNetAccount 的旧字段兜底"复活"。
      */
-    suspend fun migrateNetAccounts() {
+    suspend fun migrateNetAccounts() = withContext(Dispatchers.Default) {
+        val snapshot = context.dataStore.data.first()
+        if (snapshot[KEY_NET_USERNAME].isNullOrBlank()) return@withContext
+        val existing = snapshot[KEY_NET_ACCOUNTS]?.let { raw ->
+            runCatching { netAccountJson.decodeFromString<List<NetAccountJson>>(raw) }.getOrNull()
+        }
+        if (!existing.isNullOrEmpty()) return@withContext
         val s = current()
-        if (s.netAccounts.isNotEmpty() || s.netUsername.isBlank()) return
-        saveNetAccounts(
-            listOf(NetAccount(id = "acc1", username = s.netUsername, password = s.netPassword, type = s.netAccountType)),
-            activeId = "acc1",
-        )
-        context.dataStore.edit { p ->
+        if (s.netAccounts.isNotEmpty() || s.netUsername.isBlank()) return@withContext
+        editWithCrypto { p, dek ->
+            p[KEY_NET_ACCOUNTS] = netAccountJson.encodeToString(
+                listOf(NetAccountJson("acc1", s.netUsername, CryptoBox.enc(s.netPassword, dek), s.netAccountType)),
+            )
+            p[KEY_NET_ACTIVE] = "acc1"
             p.remove(KEY_NET_USERNAME)
             p.remove(KEY_NET_PASSWORD)
             p.remove(KEY_NET_ACCOUNT_TYPE)
@@ -426,11 +577,6 @@ class AuthStore(private val context: Context) {
     /** 校园网自动登录开关（前台服务常驻与否） */
     suspend fun setNetAutoLogin(enabled: Boolean) {
         context.dataStore.edit { p -> p[KEY_NET_AUTO_LOGIN] = enabled }
-    }
-
-    /** 切换是否显示午1/午2 */
-    suspend fun setShowNoonClasses(show: Boolean) {
-        context.dataStore.edit { p -> p[KEY_SHOW_NOON_CLASSES] = show }
     }
 
     /** 保存主题模式 */
@@ -446,9 +592,9 @@ class AuthStore(private val context: Context) {
     suspend fun current(): AuthState = state.first()
 
     suspend fun saveCredentials(username: String, password: String, deviceId: String) {
-        context.dataStore.edit { p ->
+        editWithCrypto { p, dek ->
             p[KEY_USERNAME] = username
-            p[KEY_PASSWORD] = CryptoBox.enc(password)
+            p[KEY_PASSWORD] = CryptoBox.enc(password, dek)
             p[KEY_DEVICE_ID] = deviceId
         }
     }
@@ -461,43 +607,34 @@ class AuthStore(private val context: Context) {
         gatewayToken: String,
         userInfo: UserInfoSnapshot? = null,
     ) {
-        context.dataStore.edit { p ->
+        editWithCrypto { p, dek ->
             p[KEY_USERNAME] = username
-            p[KEY_PASSWORD] = CryptoBox.enc(password)
+            p[KEY_PASSWORD] = CryptoBox.enc(password, dek)
             p[KEY_DEVICE_ID] = deviceId
-            p[KEY_LOGIN_TOKEN] = CryptoBox.enc(loginToken)
-            p[KEY_GATEWAY_TOKEN] = CryptoBox.enc(gatewayToken)
+            p[KEY_LOGIN_TOKEN] = CryptoBox.enc(loginToken, dek)
+            p[KEY_GATEWAY_TOKEN] = CryptoBox.enc(gatewayToken, dek)
             p.remove(KEY_ACCESS_TOKEN)
             p.remove(KEY_ACCESS_EXPIRY)
             if (userInfo != null) {
-                p[KEY_USER_NAME] = CryptoBox.enc(userInfo.userName)
-                p[KEY_COLLEGE] = CryptoBox.enc(userInfo.college)
-                p[KEY_XYKH] = CryptoBox.enc(userInfo.xykh)
+                p[KEY_USER_NAME] = CryptoBox.enc(userInfo.userName, dek)
+                p[KEY_COLLEGE] = CryptoBox.enc(userInfo.college, dek)
+                p[KEY_XYKH] = CryptoBox.enc(userInfo.xykh, dek)
             }
         }
     }
 
-    suspend fun saveLoginResult(loginToken: String, gatewayToken: String) {
-        context.dataStore.edit { p ->
-            p[KEY_LOGIN_TOKEN] = CryptoBox.enc(loginToken)
-            p[KEY_GATEWAY_TOKEN] = CryptoBox.enc(gatewayToken)
-            p.remove(KEY_ACCESS_TOKEN)
-            p.remove(KEY_ACCESS_EXPIRY)
-        }
-    }
-
     suspend fun saveAccessToken(accessToken: String) {
-        context.dataStore.edit { p ->
-            p[KEY_ACCESS_TOKEN] = CryptoBox.enc(accessToken)
+        editWithCrypto { p, dek ->
+            p[KEY_ACCESS_TOKEN] = CryptoBox.enc(accessToken, dek)
             p[KEY_ACCESS_EXPIRY] = System.currentTimeMillis() + 120_000
         }
     }
 
     suspend fun saveUserInfo(userName: String, college: String, xykh: String) {
-        context.dataStore.edit { p ->
-            p[KEY_USER_NAME] = CryptoBox.enc(userName)
-            p[KEY_COLLEGE] = CryptoBox.enc(college)
-            p[KEY_XYKH] = CryptoBox.enc(xykh)
+        editWithCrypto { p, dek ->
+            p[KEY_USER_NAME] = CryptoBox.enc(userName, dek)
+            p[KEY_COLLEGE] = CryptoBox.enc(college, dek)
+            p[KEY_XYKH] = CryptoBox.enc(xykh, dek)
         }
     }
 
@@ -509,24 +646,42 @@ class AuthStore(private val context: Context) {
         context.dataStore.edit { p -> p[KEY_LAST_SYNC] = System.currentTimeMillis() }
     }
 
-    /** 历史明文及旧版误保留的 v1: 前缀明文升级为密文，有效密文保持原值。 */
-    suspend fun migrateEncryption() {
+    /** 快速判断是否需要从历史明文 / v1: 升级到 v2: 信封加密（已升级时零 Keystore IPC、零磁盘写入）。 */
+    private fun needsMigration(p: Preferences): Boolean {
+        val accounts = p[KEY_NET_ACCOUNTS]?.let { raw ->
+            runCatching { netAccountJson.decodeFromString<List<NetAccountJson>>(raw) }.getOrNull()
+        }
+        val hasAnySecret = ENCRYPTED_KEYS.any { !p[it].isNullOrEmpty() } ||
+            accounts?.any { it.password.isNotEmpty() } == true
+        if (!hasAnySecret) return false
+        if (!CryptoBox.hasValidWrappedDek(p[KEY_WRAPPED_DEK])) return true
+        if (ENCRYPTED_KEYS.any { !CryptoBox.isV2(p[it]) }) return true
+        if (accounts?.any { !CryptoBox.isV2(it.password) } == true) return true
+        return false
+    }
+
+    /** 历史明文与 v1: 逐字段 Keystore 密文一次性升级为 v2: 信封密文（后台线程执行，已升级时直接跳过）。 */
+    suspend fun migrateEncryption() = withContext(Dispatchers.Default) {
+        val snapshot = context.dataStore.data.first()
+        if (!needsMigration(snapshot)) return@withContext
         context.dataStore.edit { p ->
-            listOf(
-                KEY_PASSWORD, KEY_LOGIN_TOKEN, KEY_GATEWAY_TOKEN, KEY_ACCESS_TOKEN,
-                KEY_USER_NAME, KEY_COLLEGE, KEY_XYKH, KEY_ET_TOKEN, KEY_YKT_ACC_NAME,
-                KEY_NET_PASSWORD, KEY_JWQE_TOKEN, KEY_AMAP_API_KEY,
-            ).forEach { k ->
+            if (!needsMigration(p)) return@edit
+            val dek = ensureDek(p)
+            ENCRYPTED_KEYS.forEach { k ->
                 val v = p[k]
-                if (!v.isNullOrEmpty()) p[k] = CryptoBox.migrate(v)
+                if (!v.isNullOrEmpty()) {
+                    val migrated = CryptoBox.migrate(v, dek)
+                    if (migrated != v) p[k] = migrated
+                }
             }
             val accounts = p[KEY_NET_ACCOUNTS]?.let { raw ->
                 runCatching { netAccountJson.decodeFromString<List<NetAccountJson>>(raw) }.getOrNull()
             }
             if (accounts != null) {
-                p[KEY_NET_ACCOUNTS] = netAccountJson.encodeToString(
-                    accounts.map { it.copy(password = CryptoBox.migrate(it.password)) },
-                )
+                val migrated = accounts.map { it.copy(password = CryptoBox.migrate(it.password, dek)) }
+                if (migrated != accounts) {
+                    p[KEY_NET_ACCOUNTS] = netAccountJson.encodeToString(migrated)
+                }
             }
         }
     }
@@ -554,6 +709,7 @@ class AuthStore(private val context: Context) {
             p.remove(KEY_NET_ACCOUNTS)
             p.remove(KEY_NET_ACTIVE)
         }
+        CryptoBox.clearCache()
     }
 
     /** 退出最后阶段：撤销登录态并清除短信会话。 */
@@ -565,6 +721,7 @@ class AuthStore(private val context: Context) {
             p.remove(KEY_ACCESS_EXPIRY)
             p.remove(KEY_SKIP_CAPTCHA)
         }
+        CryptoBox.clearCache()
     }
 
     /** 仅保留 username 供下次登录预填。 */

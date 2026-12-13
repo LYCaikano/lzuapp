@@ -1,40 +1,32 @@
 package li.lyc.lzuapp.ui.ykt
 
 import android.annotation.SuppressLint
-import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
-import android.util.Log
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
+import androidx.core.net.toUri
 import androidx.lifecycle.lifecycleScope
-import li.lyc.lzuapp.KcbApplication
-import li.lyc.lzuapp.data.repo.YktRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import li.lyc.lzuapp.KcbApplication
+import li.lyc.lzuapp.data.repo.YktRepository
 
 /**
  * 收银台（校园卡充值/缴费支付页）：纯 View 独立 Activity。
- * 与 ElecActivity 同因：Compose 内嵌 WebView 加载远程页面在本机不上屏（白屏）。
- * 逻辑与原 RechargeWebScreen 一致：拦截回调地址取 out_trade_no 后轮询查单，
- * 结果覆盖层提示成功/失败。
+ * 拦截回调地址取 out_trade_no 后轮询查单，结果覆盖层提示成功/失败。
  */
 @SuppressLint("SetJavaScriptEnabled")
 class CashierActivity : ComponentActivity() {
@@ -53,9 +45,7 @@ class CashierActivity : ComponentActivity() {
 
     private val repo by lazy { (application as KcbApplication).container.yktRepository }
 
-    /** 跟随 App 内主题设置（设置-深色模式），而非系统 uiMode */
-    private var night: Boolean = false
-
+    private lateinit var palette: WebChromePalette
     private var webView: WebView? = null
     private lateinit var webContainer: FrameLayout
     private lateinit var overlay: LinearLayout
@@ -74,21 +64,8 @@ class CashierActivity : ComponentActivity() {
             finish()
             return
         }
-        expectedOrderNum = android.net.Uri.parse(url).getQueryParameter("out_trade_no")
-        // AuthStore 是进程级单例且 MainActivity 已读过，first() 走内存缓存立即可得
-        val mode = li.lyc.lzuapp.theme.ThemeMode.fromStorage(
-            kotlinx.coroutines.runBlocking {
-                (application as KcbApplication).container.authStore.current().themeMode
-            },
-        )
-        night = when (mode) {
-            li.lyc.lzuapp.theme.ThemeMode.SYSTEM ->
-                resources.configuration.uiMode and
-                    android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
-                    android.content.res.Configuration.UI_MODE_NIGHT_YES
-            li.lyc.lzuapp.theme.ThemeMode.LIGHT -> false
-            li.lyc.lzuapp.theme.ThemeMode.DARK -> true
-        }
+        expectedOrderNum = url.toUri().getQueryParameter("out_trade_no")
+        palette = resolveWebChromePalette()
         buildContent()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -101,66 +78,20 @@ class CashierActivity : ComponentActivity() {
 
     override fun onDestroy() {
         pollJob?.cancel()
-        webView?.let { wv ->
-            (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.stopLoading()
-            wv.loadUrl("about:blank")
-            wv.destroy()
-        }
+        destroyWebViewSafely(webView)
         webView = null
         super.onDestroy()
     }
 
-    // ---------- UI ----------
-
-    private fun dp(v: Int): Int = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics,
-    ).toInt()
-
     private fun buildContent() {
-        val night = night
-        val bg = if (night) 0xFF0F1419.toInt() else 0xFFF8FAFC.toInt()
-        val textColor = if (night) 0xFFE6E8EB.toInt() else 0xFF1A1A1A.toInt()
-
-        val root = FrameLayout(this)
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        val topBar = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56))
-            setBackgroundColor(bg)
-        }
-        val backBtn = ImageButton(this).apply {
-            setImageResource(li.lyc.lzuapp.R.drawable.ic_arrow_back_24)
-            setColorFilter(textColor)
-            contentDescription = "返回"
-            background = null
-            layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.START or Gravity.CENTER_VERTICAL)
-            setOnClickListener { onBackPressedDispatcher.onBackPressed() }
-        }
-        val title = TextView(this).apply {
-            text = "收银台"
-            textSize = 20f
-            setTextColor(textColor)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_VERTICAL,
-            ).apply { marginStart = dp(56) }
-        }
-        topBar.addView(backBtn)
-        topBar.addView(title)
-        column.addView(topBar)
-
-        webContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        column.addView(webContainer)
-        root.addView(column)
+        val chrome = createWebChromeViews("收银台", palette)
+        webContainer = chrome.webContainer
 
         // 结果覆盖层（轮询中/成功/失败）
         overlayText = TextView(this).apply {
             textSize = 15f
             gravity = Gravity.CENTER
-            setTextColor(textColor)
+            setTextColor(palette.onBackground)
         }
         overlayProgress = ProgressBar(this)
         overlayButton = Button(this).apply {
@@ -169,37 +100,18 @@ class CashierActivity : ComponentActivity() {
         overlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(bg)
+            setBackgroundColor(palette.background)
             visibility = View.GONE
-            addView(overlayProgress, LinearLayout.LayoutParams(dp(32), dp(32)))
-            addView(overlayText, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(12) })
-            addView(overlayButton, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(16) })
+            addView(overlayProgress, LinearLayout.LayoutParams(dpToPx(32), dpToPx(32)))
+            addView(overlayText, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpToPx(12) })
+            addView(overlayButton, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpToPx(16) })
         }
-        root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
-
-        setContentView(root)
-
-        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
-        androidx.core.view.WindowInsetsControllerCompat(window, root).apply {
-            isAppearanceLightStatusBars = !night
-            isAppearanceLightNavigationBars = !night
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(topBar) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.statusBars())
-            v.setPadding(0, bars.top, 0, 0)
-            v.layoutParams = v.layoutParams.apply { height = dp(56) + bars.top }
-            insets
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
-            v.setPadding(0, 0, 0, bars.bottom)
-            insets
-        }
+        chrome.root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        setContentView(chrome.root)
     }
 
     private fun render() {
-        val s = state
-        when (s) {
+        when (val s = state) {
             is State.Loading -> overlay.visibility = View.GONE
             is State.Polling -> {
                 overlayText.text = "正在确认支付结果…"
@@ -224,11 +136,7 @@ class CashierActivity : ComponentActivity() {
         }
     }
 
-    // ---------- 查单轮询（与原 RechargeWebScreen 一致） ----------
-
     private fun pollOrder(orderNum: String) {
-        // 与本次下单订单号比对，不一致不采信（防把别的订单结果套到本单）；
-        // cashierUrl 未带订单号时无法比对，按原样采信
         if (expectedOrderNum != null && orderNum != expectedOrderNum) return
         pollJob?.cancel()
         state = State.Polling
@@ -260,22 +168,27 @@ class CashierActivity : ComponentActivity() {
         }
     }
 
-    // ---------- WebView ----------
-
     private fun loadCashier(url: String) {
         // 收银台地址来自下单响应：仅允许白名单域，防任意 URL 在 JS 开启的 WebView 里加载
-        if (!isAllowedCashierUrl(android.net.Uri.parse(url))) {
+        if (!isAllowedCashierUrl(url.toUri())) {
             Toast.makeText(this, "收银台地址异常", Toast.LENGTH_SHORT).show()
             state = State.Failed("收银台地址异常，请返回重试")
             render()
             return
         }
         val wv = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                allowFileAccessFromFileURLs = false
+                allowUniversalAccessFromFileURLs = false
+            }
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
-                    view: WebView, request: WebResourceRequest,
+                    view: WebView,
+                    request: WebResourceRequest,
                 ): Boolean {
                     val u = request.url
                     // 拦截充值回调：取 out_trade_no 查单
@@ -288,15 +201,9 @@ class CashierActivity : ComponentActivity() {
                         }
                         return true
                     }
-                    // 微信/支付宝 scheme 尝试跳起对应 App
-                    if (u.scheme == "weixin" || u.scheme == "alipays") {
-                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, u)) }
-                        return true
-                    }
-                    // 其它非 http(s) scheme（intent://、tel: 等）：外部兜底打开，
-                    // 防 ERR_UNKNOWN_URL_SCHEME 白屏
+                    // 非 http(s) scheme（微信/支付宝唤起、拨号等）：安全校验后外部打开
                     if (u.scheme != "http" && u.scheme != "https") {
-                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, u)) }
+                        openExternalUriSafely(u)
                         return true
                     }
                     // 微信 MWEB 收银台：必须带校付宝 Referer 加载，否则微信侧直接报错页
@@ -313,27 +220,24 @@ class CashierActivity : ComponentActivity() {
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    // 部分收银台直接 302 到回调地址
                     if (url?.startsWith(RECHARGE_CALLBACK) == true) {
-                        val orderNum = android.net.Uri.parse(url).getQueryParameter("out_trade_no")
+                        val orderNum = url.toUri().getQueryParameter("out_trade_no")
                         if (!orderNum.isNullOrEmpty()) pollOrder(orderNum)
                     }
                 }
 
                 override fun onPageFinished(view: WebView, url: String?) {
-                    // 校付宝系页面 translateZ 合成层在本机渲染失败（见 ElecActivity 注释）
                     view.evaluateJavascript(ANTI_GPU_LAYER_JS, null)
                 }
             }
         }
         webContainer.addView(wv, FrameLayout.LayoutParams(-1, -1))
         webView = wv
-        // 下单直接返回微信 MWEB 地址时，首次加载同样要带 Referer
         if (url.startsWith(WX_MWEB_PREFIX)) {
             wv.loadUrl(url, WX_MWEB_HEADERS)
         } else {
             wv.loadUrl(url)
         }
-        Log.i(TAG, "cashier loaded: ${url.take(80)}")
+        webDebugLog(TAG, "cashier loaded: ${redactUrlForLog(url)}")
     }
 }

@@ -1,19 +1,12 @@
 package li.lyc.lzuapp.ui.dorm
 
+import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import li.lyc.lzuapp.data.SignPhotoLibrary
-import li.lyc.lzuapp.data.repo.FdmCategory
-import li.lyc.lzuapp.data.repo.FdmDayTasks
-import li.lyc.lzuapp.data.repo.FdmRepository
-import li.lyc.lzuapp.data.repo.FdmStats
-import li.lyc.lzuapp.data.repo.FdmTask
-import li.lyc.lzuapp.data.repo.FdmTaskDetail
-import li.lyc.lzuapp.util.GeoTransform
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +17,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import li.lyc.lzuapp.data.SignPhotoLibrary
+import li.lyc.lzuapp.data.repo.FdmCategory
+import li.lyc.lzuapp.data.repo.FdmDayTasks
+import li.lyc.lzuapp.data.repo.FdmRepository
+import li.lyc.lzuapp.data.repo.FdmStats
+import li.lyc.lzuapp.data.repo.FdmTask
+import li.lyc.lzuapp.data.repo.FdmTaskDetail
+import li.lyc.lzuapp.util.ActionCooldown
+import li.lyc.lzuapp.util.GeoTransform
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -85,16 +87,6 @@ data class DormUiState(
         } else null
 }
 
-class DormViewModelFactory(
-    private val repo: FdmRepository,
-    private val app: Context,
-) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return DormViewModel(repo, app) as T
-    }
-}
-
 class DormViewModel(
     private val repo: FdmRepository,
     app: Context,
@@ -120,8 +112,10 @@ class DormViewModel(
     }
 
     /** 顶栏刷新 1s 节流（冷却内点击直接无视）；签到相关按钮 500ms 冷却 */
-    private var lastRefreshAt = 0L
-    private var lastActionAt = 0L
+    private val refreshCooldown = ActionCooldown(1_000L)
+    private val actionCooldown = ActionCooldown(500L)
+    private val enterCooldown = ActionCooldown(5_000L)
+    private val detailRefreshCooldown = ActionCooldown(500L)
 
     /** loadAllInternal 串行化：refresh 绕过 loading 守卫直接调用，与在途 loadAll 交错时防旧结果覆盖新结果 */
     private val loadMutex = Mutex()
@@ -147,9 +141,7 @@ class DormViewModel(
 
     /** 手动刷新（1s 冷却）：无条件主动重跑认证链（参照课表 forceRefresh），再加载数据；toast + 顶栏文案：刷新中/刷新成功 */
     fun refresh() {
-        val now = System.currentTimeMillis()
-        if (now - lastRefreshAt < 1000) return
-        lastRefreshAt = now
+        if (!refreshCooldown.tryAcquire()) return
         repo.log("refresh: forceRelogin 开始")
         announce("刷新中")
         _uiState.value = _uiState.value.copy(
@@ -182,11 +174,8 @@ class DormViewModel(
     }
 
     /** 每次进入查寝页都真实校验一次登录态（VM 是 Activity 作用域，init 只在进程启动时跑一次） */
-    private var lastEnterAt = 0L
     fun onEnterPage() {
-        val now = System.currentTimeMillis()
-        if (now - lastEnterAt < 5_000) return // 与 init/retry 的连发去重
-        lastEnterAt = now
+        if (!enterCooldown.tryAcquire()) return // 与 init/retry 的连发去重
         val s = _uiState.value
         repo.log("onEnterPage: checking=${s.checking} loading=${s.loading} refreshing=${s.refreshing} error=${s.error} running=${s.runningTasks.size} records=${s.monthRecords.size} stats=${s.stats != null}")
         // 刷新/校验/加载进行中时让路：刷新流程在后台继续，不在此插入第二次校验（防竞态误报）
@@ -234,7 +223,7 @@ class DormViewModel(
         return@withLock try {
             val running = repo.runningTasks()
             val month = repo.monthData(currentMonth())
-            android.util.Log.d(
+            Log.d(
                 "DormVM",
                 "loadAll running=${(running as? FdmRepository.FdmResult.Ok)?.data?.size}/${(running as? FdmRepository.FdmResult.Err)?.message} monthErr=${(month as? FdmRepository.FdmResult.Err)?.message}",
             )
@@ -291,11 +280,8 @@ class DormViewModel(
     }
 
     /** 照片签名 URL 过期/加载失败时重取详情换新 URL（500ms 冷却） */
-    private var lastDetailRefreshAt = 0L
     fun refreshDetail() {
-        val now = System.currentTimeMillis()
-        if (now - lastDetailRefreshAt < 500) return
-        lastDetailRefreshAt = now
+        if (!detailRefreshCooldown.tryAcquire()) return
         _uiState.value.signTask?.let { reloadDetail(it) }
     }
 
@@ -381,7 +367,7 @@ class DormViewModel(
     }
 
     /** 批量添加照片到照片库（系统照片选择器多选结果） */
-    fun addLibraryPhotos(uris: List<Uri>, resolver: android.content.ContentResolver) {
+    fun addLibraryPhotos(uris: List<Uri>, resolver: ContentResolver) {
         if (uris.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             var added = 0
@@ -406,9 +392,7 @@ class DormViewModel(
      * 扰动后上传；纯定位任务不传照片。参考 fudaomao-auto-check-in run.py。
      */
     fun oneClickSign() {
-        val now = System.currentTimeMillis()
-        if (now - lastActionAt < 500) return
-        lastActionAt = now
+        if (!actionCooldown.tryAcquire()) return
         val s = _uiState.value
         val task = s.signTask ?: return
         // 一键签到与手动同一准入：未签在时段内可签；更新模式按 canUpdate
@@ -487,9 +471,7 @@ class DormViewModel(
      * 更新模式（已签到任务重新提交）走同一接口。
      */
     fun confirmSign() {
-        val now = System.currentTimeMillis()
-        if (now - lastActionAt < 500) return
-        lastActionAt = now
+        if (!actionCooldown.tryAcquire()) return
         val s = _uiState.value
         val task = s.signTask ?: return
         // 更新模式下允许已签到任务重新提交；否则必须可签

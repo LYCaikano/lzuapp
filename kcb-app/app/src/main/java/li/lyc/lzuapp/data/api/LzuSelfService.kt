@@ -1,12 +1,15 @@
 package li.lyc.lzuapp.data.api
 
 import android.annotation.SuppressLint
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import li.lyc.lzuapp.util.md5Hex
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 import java.net.URLEncoder
-import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
@@ -47,7 +50,7 @@ class LzuSelfService {
         override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
     }
     private val sslContext: SSLContext = SSLContext.getInstance("TLS").apply {
-        init(null, arrayOf(trustAll), java.security.SecureRandom())
+        init(null, arrayOf(trustAll), SecureRandom())
     }
     @SuppressLint("BadHostnameVerifier")
     private val hostVerifier = HostnameVerifier { hostname, _ ->
@@ -68,15 +71,11 @@ class LzuSelfService {
         return conn
     }
 
-    private fun md5Hex(s: String): String =
-        MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-
     /** SSO 登录拿会话 Cookie。账号密码错误会 302 回登录页（无 Set-Cookie）。 */
     private fun ssoLogin(username: String, password: String): Session {
-        val data = android.util.Base64.encodeToString(
+        val data = Base64.encodeToString(
             "zh-CN:$username:${md5Hex(password)}".toByteArray(Charsets.UTF_8),
-            android.util.Base64.NO_WRAP,
+            Base64.NO_WRAP,
         )
         val conn = connect("$BASE/site/sso?data=${URLEncoder.encode(data, "UTF-8")}")
         try {
@@ -104,14 +103,14 @@ class LzuSelfService {
     }
 
     /** 拉取 /home：刷新 csrf token 并解析在线设备列表 */
-    private fun fetchHome(s: Session): Pair<String, List<NetDevice>> {
+    private fun fetchHome(s: Session): List<NetDevice> {
         val page = httpGet("/home", s)
         Regex("""<meta name="csrf-param" content="([^"]+)"""").find(page)
             ?.let { s.csrfParam = it.groupValues[1] }
         s.csrfToken = Regex("""<meta name="csrf-token" content="([^"]+)"""")
             .find(page)?.groupValues?.get(1)
             ?: throw SelfServiceException("自助服务页面异常")
-        return page to parseDevices(page)
+        return parseDevices(page)
     }
 
     /** 解析在线设备表：data-key=rad_online_id，列 0=用户名 1=IP 3=上线时间 10=产品，下线链接带 user_mac */
@@ -126,7 +125,7 @@ class LzuSelfService {
                 ip = m.groupValues[3].trim(),
                 since = m.groupValues[4].trim(),
                 product = m.groupValues[5].trim(),
-                mac = java.net.URLDecoder.decode(m.groupValues[6], "UTF-8"),
+                mac = URLDecoder.decode(m.groupValues[6], "UTF-8"),
             )
         }.toList()
     }
@@ -135,7 +134,7 @@ class LzuSelfService {
     suspend fun onlineDevices(username: String, password: String): List<NetDevice> =
         withContext(Dispatchers.IO) {
             val s = ssoLogin(username, password)
-            fetchHome(s).second
+            fetchHome(s)
         }
 
     /** 强制下线指定设备。成功返回 true（Yii 删除后 302 回 /home）。 */
@@ -143,12 +142,13 @@ class LzuSelfService {
         withContext(Dispatchers.IO) {
             val s = ssoLogin(username, password)
             fetchHome(s) // 刷新 csrf token
-            val url = "$BASE/home/delete?id=${device.id}&user_mac=${URLEncoder.encode(device.mac, "UTF-8")}"
+            val url = "$BASE/home/delete?id=${URLEncoder.encode(device.id, "UTF-8")}&user_mac=${URLEncoder.encode(device.mac, "UTF-8")}"
             val conn = connect(url, s.cookie)
             try {
                 conn.requestMethod = "POST"
                 conn.doOutput = true
-                val body = "${s.csrfParam}=${URLEncoder.encode(s.csrfToken, "UTF-8")}"
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                val body = "${URLEncoder.encode(s.csrfParam, "UTF-8")}=${URLEncoder.encode(s.csrfToken, "UTF-8")}"
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                 conn.responseCode in 200..399
             } finally {

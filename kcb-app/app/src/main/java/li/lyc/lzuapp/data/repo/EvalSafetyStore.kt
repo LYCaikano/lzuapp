@@ -4,6 +4,7 @@ import android.content.Context
 import li.lyc.lzuapp.data.api.EvalRequestGate
 import li.lyc.lzuapp.data.api.model.EvalCourse
 import li.lyc.lzuapp.data.api.model.EvalTeacherRecord
+import li.lyc.lzuapp.util.sha256Hex
 
 /** Identity excludes mutable result IDs and status flags. */
 internal fun EvalCourse.targetKey(): List<String> = listOf(
@@ -52,7 +53,7 @@ class EvalSafetyStore(context: Context) : EvalRequestGate.Store {
     private fun key(account: String, taskId: Long, course: EvalCourse): String {
         val parts = listOf(account, taskId.toString()) + course.targetKey()
         val bytes = parts.joinToString("") { "${it.length}:$it" }.toByteArray(Charsets.UTF_8)
-        return "attempt_" + java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        return "attempt_" + sha256Hex(bytes)
     }
 }
 

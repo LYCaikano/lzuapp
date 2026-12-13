@@ -25,6 +25,8 @@ object DebugTls {
     private val state = MutableStateFlow(false)
     val enabled = state.asStateFlow()
     private val clients = WeakHashMap<OkHttpClient, OkHttpClient>()
+    private var debugConnectionPool: ConnectionPool? = null
+    private var debugDispatcher: Dispatcher? = null
     @Volatile private var generation = 0L
     private val systemSocketFactory = HttpsURLConnection.getDefaultSSLSocketFactory()
     private val systemHostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
@@ -57,10 +59,13 @@ object DebugTls {
         HttpsURLConnection.setDefaultHostnameVerifier(if (value) debugHostnameVerifier else systemHostnameVerifier)
         state.value = value
         if (!value) {
-            clients.values.forEach {
-                it.dispatcher.cancelAll()
-                it.connectionPool.evictAll()
+            debugDispatcher?.let { dispatcher ->
+                dispatcher.cancelAll()
+                dispatcher.executorService.shutdown()
             }
+            debugConnectionPool?.evictAll()
+            debugDispatcher = null
+            debugConnectionPool = null
             clients.clear()
             onDisabled()
         }
@@ -70,11 +75,13 @@ object DebugTls {
     internal fun newCall(client: OkHttpClient, request: Request): Call {
         val transport = if (!state.value) client else clients.getOrPut(client) {
             val session = generation
+            val pool = debugConnectionPool ?: ConnectionPool().also { debugConnectionPool = it }
+            val dispatcher = debugDispatcher ?: Dispatcher().also { debugDispatcher = it }
             client.newBuilder()
                 .sslSocketFactory(debugSocketFactory, debugTrustManager)
                 .hostnameVerifier(debugHostnameVerifier)
-                .connectionPool(ConnectionPool())
-                .dispatcher(Dispatcher())
+                .connectionPool(pool)
+                .dispatcher(dispatcher)
                 .addInterceptor { chain ->
                     if (!state.value || session != generation) throw IOException("不安全的 SSL 调试会话已结束")
                     chain.proceed(chain.request())

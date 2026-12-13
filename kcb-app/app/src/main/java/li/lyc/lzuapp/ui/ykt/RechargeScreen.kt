@@ -1,13 +1,7 @@
 package li.lyc.lzuapp.ui.ykt
 
-import android.annotation.SuppressLint
-import android.content.Intent
-import android.graphics.Bitmap
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,9 +9,9 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -35,30 +29,27 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
-import li.lyc.lzuapp.data.repo.YktChannel
-import li.lyc.lzuapp.data.repo.YktRepository
-import li.lyc.lzuapp.data.repo.YktWallet
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import li.lyc.lzuapp.data.repo.YktChannel
+import li.lyc.lzuapp.data.repo.YktRepository
+import li.lyc.lzuapp.data.repo.YktWallet
+import li.lyc.lzuapp.ui.common.LoadingStateBox
+import li.lyc.lzuapp.util.ActionCooldown
+import li.lyc.lzuapp.util.viewModelFactory
+import java.util.Locale
 
 /** 充值回调占位地址（WebView 拦截，不会真实加载） */
 const val RECHARGE_CALLBACK = "https://kcb.local/rechargeResult"
@@ -71,7 +62,7 @@ const val RECHARGE_CALLBACK = "https://kcb.local/rechargeResult"
  *   xiaofubao.com = 下单接口实际返回的第一跳收银台域（对齐原 app H5Activity）
  * 其余一律拒绝（拦截并提示）。
  */
-internal fun isAllowedCashierUrl(uri: android.net.Uri): Boolean {
+internal fun isAllowedCashierUrl(uri: Uri): Boolean {
     val scheme = uri.scheme?.lowercase() ?: return false
     if (scheme != "http" && scheme != "https") return false
     val host = uri.host?.lowercase() ?: return false
@@ -105,19 +96,12 @@ data class RechargeUiState(
     val cashierUrl: String? = null,
 )
 
-class RechargeViewModelFactory(private val repo: YktRepository) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return RechargeViewModel(repo) as T
-    }
-}
-
 class RechargeViewModel(private val repo: YktRepository) : ViewModel() {
 
     private val _uiState = MutableStateFlow(RechargeUiState())
     val uiState: StateFlow<RechargeUiState> = _uiState.asStateFlow()
 
-    private var lastActionAt = 0L
+    private val submitCooldown = ActionCooldown()
 
     init {
         // 进页先静默校验登录态（仓库层 withYktRetry 内建），再加载钱包与渠道
@@ -179,9 +163,7 @@ class RechargeViewModel(private val repo: YktRepository) : ViewModel() {
     fun setChannel(c: YktChannel) = _uiState.value.let { _uiState.value = it.copy(selectedChannel = c) }
 
     fun submit() {
-        val now = System.currentTimeMillis()
-        if (now - lastActionAt < 500) return
-        lastActionAt = now
+        if (!submitCooldown.tryAcquire()) return
         val s = _uiState.value
         if (s.submitting) return
         val wallet = s.wallet ?: run {
@@ -195,7 +177,7 @@ class RechargeViewModel(private val repo: YktRepository) : ViewModel() {
             _uiState.value = s.copy(error = "请输入正确的充值金额"); return
         }
         // 提交前规范化（"10." 这类输入原样提交会被服务端拒绝或金额错位）
-        val money = "%.2f".format(java.util.Locale.US, amount)
+        val money = "%.2f".format(Locale.US, amount)
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(submitting = true, error = null)
             when (val r = repo.rechargeOrder(money, wallet, channel, RECHARGE_CALLBACK)) {
@@ -220,18 +202,18 @@ fun RechargeScreen(
     onBack: () -> Unit,
     onOpenCashier: (String) -> Unit,
     modifier: Modifier = Modifier,
-    vm: RechargeViewModel = viewModel(factory = RechargeViewModelFactory(repository)),
+    vm: RechargeViewModel = viewModel(factory = remember(repository) { viewModelFactory { RechargeViewModel(repository) } }),
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
 
     // 页面每次进入组合（含收银台返回）都静默重拉余额；先清掉上次残留的金额/错误
-    androidx.compose.runtime.LaunchedEffect(Unit) {
+    LaunchedEffect(Unit) {
         vm.reset()
         vm.refreshWallet()
     }
 
     // 下单成功 → 打开收银台 WebView
-    androidx.compose.runtime.LaunchedEffect(state.cashierUrl) {
+    LaunchedEffect(state.cashierUrl) {
         state.cashierUrl?.let {
             vm.consumeCashierUrl()
             onOpenCashier(it)
@@ -252,14 +234,13 @@ fun RechargeScreen(
         },
     ) { padding ->
         if (state.loading) {
-            Box(modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
-            }
+            LoadingStateBox(modifier = modifier.padding(padding))
         } else {
             Column(
                 modifier
                     .fillMaxSize()
                     .padding(padding)
+                    .imePadding()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {

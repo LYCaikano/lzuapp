@@ -4,6 +4,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,13 +18,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -31,6 +27,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,26 +38,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import li.lyc.lzuapp.BuildConfig
 import li.lyc.lzuapp.R
 import li.lyc.lzuapp.data.repo.CourseRepository
-
-class LoginViewModelFactory(private val repo: CourseRepository) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return LoginViewModel(repo) as T
-    }
-}
-
-@Composable
-fun rememberLoginViewModelFactory(repository: CourseRepository): LoginViewModelFactory =
-    remember(repository) { LoginViewModelFactory(repository) }
+import li.lyc.lzuapp.ui.common.MadeByLyc
+import li.lyc.lzuapp.ui.common.PasswordTextField
+import li.lyc.lzuapp.util.viewModelFactory
 
 /**
  * 深色背景下输入框固定白底深字（锁定浅色样式），避免深色主题下输入内容看不清。
@@ -87,7 +73,7 @@ fun LoginScreen(
     agreementUser: String = "",
     /** 用户在协议弹窗点了同意（持久化由调用方完成） */
     onAcceptAgreement: (String) -> Unit = {},
-    vm: LoginViewModel = viewModel(factory = rememberLoginViewModelFactory(repository)),
+    vm: LoginViewModel = viewModel(factory = remember(repository) { viewModelFactory { LoginViewModel(repository) } }),
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     var showAgreement by remember { mutableStateOf(false) }
@@ -95,7 +81,7 @@ fun LoginScreen(
     var agreementForLogin by remember { mutableStateOf(false) }
 
     // 进入登录页时重置表单（退出登录后再次进入不残留验证码/密码可见状态）
-    androidx.compose.runtime.LaunchedEffect(Unit) { vm.reset() }
+    LaunchedEffect(Unit) { vm.reset() }
 
     if (showAgreement) {
         AgreementDialog(
@@ -157,24 +143,13 @@ fun LoginScreen(
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(16.dp))
-        OutlinedTextField(
+        PasswordTextField(
             value = state.password,
             onValueChange = vm::onPasswordChange,
-            label = { Text("密码") },
-            singleLine = true,
-            visualTransformation = if (state.passwordVisible) VisualTransformation.None
-            else PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            label = "密码",
+            visible = state.passwordVisible,
+            onToggleVisible = vm::togglePasswordVisible,
             colors = LOGIN_FIELD_COLORS,
-            trailingIcon = {
-                IconButton(onClick = vm::togglePasswordVisible) {
-                    Icon(
-                        imageVector = if (state.passwordVisible) Icons.Filled.VisibilityOff
-                        else Icons.Filled.Visibility,
-                        contentDescription = if (state.passwordVisible) "隐藏密码" else "显示密码",
-                    )
-                }
-            },
             modifier = Modifier.fillMaxWidth(),
         )
         // 左侧版本号；右侧协议入口（仅查看，不强制）+ 署名（内置彩蛋手势预留）
@@ -183,7 +158,7 @@ fun LoginScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "v${li.lyc.lzuapp.BuildConfig.VERSION_NAME}",
+                "v${BuildConfig.VERSION_NAME}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 4.dp),
@@ -199,7 +174,7 @@ fun LoginScreen(
                     agreementForLogin = false
                     showAgreement = true
                 },
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp),
+                contentPadding = PaddingValues(horizontal = 4.dp),
             ) {
                 Text(
                     "用户协议",
@@ -207,7 +182,7 @@ fun LoginScreen(
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
-            li.lyc.lzuapp.ui.common.MadeByLyc()
+            MadeByLyc()
         }
 
         // 短信二次认证：内联验证码栏（登录返回 20001 后显示）

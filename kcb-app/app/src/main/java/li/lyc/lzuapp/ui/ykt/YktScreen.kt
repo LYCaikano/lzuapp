@@ -39,12 +39,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -52,6 +55,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import li.lyc.lzuapp.data.repo.YktRepository
+import li.lyc.lzuapp.ui.common.AppSurfaceCard
+import li.lyc.lzuapp.ui.common.LoadingStateBox
+import li.lyc.lzuapp.util.viewModelFactory
 
 /**
  * 校园卡主页：余额 + 付款码（60s 自动刷新 + 手动刷新）+ 充值/账单入口。
@@ -60,16 +67,16 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun YktScreen(
-    repository: li.lyc.lzuapp.data.repo.YktRepository,
+    repository: YktRepository,
     onRecharge: () -> Unit,
     onBills: () -> Unit,
     modifier: Modifier = Modifier,
-    vm: YktViewModel = viewModel(factory = YktViewModelFactory(repository)),
+    vm: YktViewModel = viewModel(factory = remember(repository) { viewModelFactory { YktViewModel(repository) } }),
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
 
     // 页面每次进入组合（切回 tab / 充值·账单返回）都静默刷新余额
-    androidx.compose.runtime.LaunchedEffect(Unit) { vm.refreshBalance() }
+    LaunchedEffect(Unit) { vm.refreshBalance() }
 
     // 付款码倒计时跟随页面可见性：不可见（切 tab/退后台/进子页面）时停止，
     // 恢复可见时立即刷一次码；退出组合时确保停掉
@@ -104,7 +111,7 @@ fun YktScreen(
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.widthIn(max = 140.dp),
                         )
                         TextButton(onClick = vm::retry) { Text("重试") }
@@ -114,20 +121,10 @@ fun YktScreen(
         },
     ) { padding ->
         when {
-            state.checking -> Box(
-                modifier.fillMaxSize().padding(padding),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "正在校验登录状态…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+            state.checking -> LoadingStateBox(
+                message = "正在校验登录状态…",
+                modifier = modifier.padding(padding),
+            )
             else -> Column(
                 modifier
                     .fillMaxSize()
@@ -149,35 +146,45 @@ fun YktScreen(
                         Icon(
                             Icons.Default.AccountBalanceWallet,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
                                 wallet?.walletName ?: "校园卡",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
                             )
                             Row(verticalAlignment = Alignment.Bottom) {
                                 Text(
                                     wallet?.money ?: if (state.balanceLoading) "…" else "—",
                                     fontSize = 28.sp,
                                     fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
                                     "元",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
                                     modifier = Modifier.padding(bottom = 4.dp),
                                 )
                             }
                         }
                         if (state.balanceLoading) {
-                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            CircularProgressIndicator(
+                                Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
                         } else {
                             IconButton(onClick = vm::refreshBalance, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Default.Refresh, contentDescription = "刷新余额", modifier = Modifier.size(18.dp))
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = "刷新余额",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
                             }
                         }
                     }
@@ -186,7 +193,7 @@ fun YktScreen(
                 Spacer(Modifier.height(16.dp))
 
                 // 付款码
-                Card(Modifier.fillMaxWidth()) {
+                AppSurfaceCard {
                     Column(
                         Modifier.fillMaxWidth().padding(16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,

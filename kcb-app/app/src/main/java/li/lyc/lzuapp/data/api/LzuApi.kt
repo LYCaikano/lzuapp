@@ -1,29 +1,31 @@
 package li.lyc.lzuapp.data.api
 
-import li.lyc.lzuapp.net.newDebugTlsCall
-
-import li.lyc.lzuapp.data.api.model.AccessTokenData
-import li.lyc.lzuapp.data.api.model.CourseData
-import li.lyc.lzuapp.data.api.model.GatewayResponse
-import li.lyc.lzuapp.data.api.model.GradeRecord
-import li.lyc.lzuapp.data.api.model.LoginData
-import li.lyc.lzuapp.data.api.model.StuXqItem
-import li.lyc.lzuapp.data.api.model.UserInfoData
-import li.lyc.lzuapp.data.api.model.XlxxData
-import li.lyc.lzuapp.util.LzuCrypto
+import android.os.Build
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import li.lyc.lzuapp.data.api.model.AccessTokenData
+import li.lyc.lzuapp.data.api.model.AddCourseRequest
+import li.lyc.lzuapp.data.api.model.CourseData
+import li.lyc.lzuapp.data.api.model.GatewayResponse
+import li.lyc.lzuapp.data.api.model.GradeRecord
+import li.lyc.lzuapp.data.api.model.LoginData
+import li.lyc.lzuapp.data.api.model.StuXqItem
+import li.lyc.lzuapp.data.api.model.XlxxData
+import li.lyc.lzuapp.net.newDebugTlsCall
+import li.lyc.lzuapp.util.LzuCrypto
+import li.lyc.lzuapp.util.runSuspendCatching
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
@@ -47,6 +49,8 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .build()
+
+        private fun encode(v: String): String = URLEncoder.encode(v, "UTF-8")
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -65,7 +69,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                 put("name", JsonPrimitive(username))
                 put("pwd", JsonPrimitive(password))
                 put("device_id", JsonPrimitive(deviceId))
-                put("divece_system", JsonPrimitive(android.os.Build.VERSION.RELEASE))
+                put("divece_system", JsonPrimitive(Build.VERSION.RELEASE))
             }.toString()
             gatewayPost<LoginData>(
                 path = "/eusp-unify-terminal/app-user/loginV2",
@@ -73,29 +77,30 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                 encryptBody = true,
                 decryptResp = true,
                 acceptCodes = setOf(1, 20001),
-            ).map { gw ->
-                gw.data ?: LoginData()
-            }
+            ).map { gw -> gw.data ?: LoginData() }
         }
 
     /** 发送短信验证码（表单，不加密） */
     suspend fun sendPhoneCaptcha(deviceId: String, sessionId: String): Result<GatewayResponse<String>> =
         withContext(Dispatchers.IO) {
-            gatewayFormPost("/eusp-unify-terminal/app-user/sendPhoneCaptcha", mapOf(
-                "deviceId" to deviceId,
-                "sessionId" to sessionId,
-            ))
+            gatewayFormPost(
+                "/eusp-unify-terminal/app-user/sendPhoneCaptcha",
+                mapOf("deviceId" to deviceId, "sessionId" to sessionId),
+            )
         }
 
     /** 校验短信验证码（表单，不加密） */
     suspend fun verifyPhoneCaptcha(deviceId: String, sessionId: String, captcha: String): Result<LoginData> =
         withContext(Dispatchers.IO) {
-            gatewayFormPost<LoginData>("/eusp-unify-terminal/app-user/verifyPhoneCaptcha", mapOf(
-                "deviceId" to deviceId,
-                "sessionId" to sessionId,
-                "appOs" to "1",
-                "captcha" to captcha,
-            )).map { gw -> gw.data ?: LoginData() }
+            gatewayFormPost<LoginData>(
+                "/eusp-unify-terminal/app-user/verifyPhoneCaptcha",
+                mapOf(
+                    "deviceId" to deviceId,
+                    "sessionId" to sessionId,
+                    "appOs" to "1",
+                    "captcha" to captcha,
+                ),
+            ).map { gw -> gw.data ?: LoginData() }
         }
 
     /**
@@ -106,8 +111,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
     suspend fun userInfo(loginToken: String, gatewayToken: String): Result<JsonObject> =
         withContext(Dispatchers.IO) {
             gatewayGet<JsonElement>(
-                path = "/eusp-unify-terminal/app-user/userInfo?loginToken=" +
-                    java.net.URLEncoder.encode(loginToken, "UTF-8"),
+                path = "/eusp-unify-terminal/app-user/userInfo?loginToken=${encode(loginToken)}",
                 authorization = gatewayToken,
                 decryptResp = true,
             ).map { gw ->
@@ -119,55 +123,39 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
             }
         }
 
+    private suspend fun requestSt(
+        loginToken: String,
+        gatewayToken: String,
+        serviceId: String = "",
+        service: String = "",
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val query = "loginToken=${encode(loginToken)}&serviceId=${encode(serviceId)}&service=${encode(service)}"
+        gatewayGet<String>(
+            path = "/eusp-unify-terminal/app-user/getSt?$query",
+            authorization = gatewayToken,
+            decryptResp = true,
+        ).map { it.data.orEmpty() }
+    }
+
     /** 获取 ST 票据 */
     suspend fun getSt(loginToken: String, gatewayToken: String): Result<String> =
-        withContext(Dispatchers.IO) {
-            val query = "loginToken=" + java.net.URLEncoder.encode(loginToken, "UTF-8") +
-                "&serviceId=&service="
-            gatewayGet<String>(
-                path = "/eusp-unify-terminal/app-user/getSt?$query",
-                authorization = gatewayToken,
-                decryptResp = true,
-            ).map { it.data.orEmpty() }
-        }
+        requestSt(loginToken, gatewayToken)
 
     /** 获取指定 service 的 ST 票据（如辅导猫 iap/loginSuccess，service 需 urlencode） */
     suspend fun getSt(loginToken: String, gatewayToken: String, service: String): Result<String> =
-        withContext(Dispatchers.IO) {
-            val query = "loginToken=" + java.net.URLEncoder.encode(loginToken, "UTF-8") +
-                "&serviceId=&service=" + java.net.URLEncoder.encode(service, "UTF-8")
-            gatewayGet<String>(
-                path = "/eusp-unify-terminal/app-user/getSt?$query",
-                authorization = gatewayToken,
-                decryptResp = true,
-            ).map { it.data.orEmpty() }
-        }
+        requestSt(loginToken, gatewayToken, service = service)
 
     /** 按服务目录 service_info_id 签 ST（如宿舍电费 29615） */
     suspend fun getStByServiceId(loginToken: String, gatewayToken: String, serviceId: String): Result<String> =
-        withContext(Dispatchers.IO) {
-            val query = "loginToken=" + java.net.URLEncoder.encode(loginToken, "UTF-8") +
-                "&serviceId=" + java.net.URLEncoder.encode(serviceId, "UTF-8") + "&service="
-            gatewayGet<String>(
-                path = "/eusp-unify-terminal/app-user/getSt?$query",
-                authorization = gatewayToken,
-                decryptResp = true,
-            ).map { it.data.orEmpty() }
-        }
+        requestSt(loginToken, gatewayToken, serviceId = serviceId)
 
     /** ST 兑换 access_token（120s 有效，仅可兑换一次） */
     suspend fun accessTokenBySt(st: String): Result<AccessTokenData> =
         withContext(Dispatchers.IO) {
-            val url = "$APPSERVICE/auth/token/accessTokenBySt?st=${java.net.URLEncoder.encode(st, "UTF-8")}&service=${java.net.URLEncoder.encode(SERVICE_URL, "UTF-8")}"
+            val url = "$APPSERVICE/auth/token/accessTokenBySt?st=${encode(st)}&service=${encode(SERVICE_URL)}"
             val request = Request.Builder().url(url).get().build()
-            runCatching {
-                client.newDebugTlsCall(request).execute().use { resp ->
-                    val text = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
-                    val gw = json.decodeFromString<GatewayResponse<AccessTokenData>>(text)
-                    if (gw.code != 1) throw ApiException("accessTokenBySt: ${gw.message}")
-                    gw.data ?: throw ApiException("accessTokenBySt: empty data")
-                }
+            executeGateway<AccessTokenData>(request, errPrefix = "accessTokenBySt: ").map { gw ->
+                gw.data ?: throw ApiException("accessTokenBySt: empty data")
             }
         }
 
@@ -189,19 +177,18 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
     /** 添加/更新自定义课程 */
     suspend fun addCustomCourse(token: String, course: CourseData): Result<GatewayResponse<JsonElement>> =
         withContext(Dispatchers.IO) {
-            appPost<JsonElement>(
+            appPost(
                 "/lzu-teaching-research/kcb/addorUpdateZdyKc",
                 token,
-                body = json.encodeToString(li.lyc.lzuapp.data.api.model.AddCourseRequest(listOf(course))),
+                body = json.encodeToString(AddCourseRequest(listOf(course))),
             )
         }
 
     /** 删除自定义课程（官方 H5：POST deleZdyKc?kch=xxx，kch 走 URL query 参数） */
     suspend fun deleteCustomCourse(token: String, kch: String): Result<GatewayResponse<JsonElement>> =
         withContext(Dispatchers.IO) {
-            appPost<JsonElement>(
-                "/lzu-teaching-research/kcb/deleZdyKc?kch=" +
-                    java.net.URLEncoder.encode(kch, "UTF-8"),
+            appPost(
+                "/lzu-teaching-research/kcb/deleZdyKc?kch=${encode(kch)}",
                 token,
                 body = "{}",
             )
@@ -214,21 +201,14 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
      */
     suspend fun getWeekCourses(token: String, zc: Int, qsbz: Int = 0): Result<List<CourseData>> =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val request = Request.Builder()
-                    .url("$APPSERVICE/lzu-teaching-research/kcb/getZdyCourse?zc=$zc&qsbz=$qsbz")
-                    .get()
-                    .header("Authorization", token)
-                    .header("Cookie", "eusp_token=$token")
-                    .build()
-                client.newDebugTlsCall(request).execute().use { resp ->
-                    val text = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
-                    val gw = json.decodeFromString<GatewayResponse<List<CourseData>>>(text)
-                    if (gw.code != 1) throw ApiException("getZdyCourse zc=$zc: ${gw.code}: ${gw.message}")
-                    gw.data.orEmpty()
-                }
-            }
+            val request = Request.Builder()
+                .url("$APPSERVICE/lzu-teaching-research/kcb/getZdyCourse?zc=$zc&qsbz=$qsbz")
+                .get()
+                .header("Authorization", token)
+                .header("Cookie", "eusp_token=$token")
+                .build()
+            executeGateway<List<CourseData>>(request, errPrefix = "getZdyCourse zc=$zc: ")
+                .map { it.data.orEmpty() }
         }
 
     // ---------- 成绩查询（wdcj 命名空间，认证同课表） ----------
@@ -258,7 +238,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
      */
     suspend fun getMailJumpUrl(token: String): Result<String> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
                 val request = Request.Builder()
                     .url("$APPSERVICE/eusp-email-server/service/mail/getJumpMenu")
                     .post("""{"data":{}}""".toRequestBody(mediaType))
@@ -271,7 +251,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                     // 成功是裸 URL 字符串；失败是 GatewayResponse JSON（code 前置给上层重试判定）
                     if (text.startsWith("http")) return@use text
                     val gw = runCatching {
-                        json.decodeFromString<GatewayResponse<kotlinx.serialization.json.JsonElement>>(text)
+                        json.decodeFromString<GatewayResponse<JsonElement>>(text)
                     }.getOrNull()
                     if (gw != null) throw ApiException("${gw.code}: ${gw.message}")
                     throw ApiException("getJumpMenu: $text")
@@ -281,9 +261,25 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
 
     // ---------- HTTP 封装 ----------
 
-    /**
-     * gateway 网关 POST。AES 加密/解密，[acceptCodes] 之外的 code 视为异常。
-     */
+    private suspend inline fun <reified T> executeGateway(
+        request: Request,
+        decryptResp: Boolean = false,
+        acceptCodes: Set<Int> = setOf(1),
+        errPrefix: String = "",
+    ): Result<GatewayResponse<T>> = runSuspendCatching {
+        client.newDebugTlsCall(request).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
+            val final = if (decryptResp) LzuCrypto.decryptHex(text) else text
+            val gw = json.decodeFromString<GatewayResponse<T>>(final)
+            if (gw.code !in acceptCodes) {
+                throw ApiException("$errPrefix${gw.code}: ${gw.message}")
+            }
+            gw
+        }
+    }
+
+    /** gateway 网关 POST。AES 加密/解密，[acceptCodes] 之外的 code 视为异常。 */
     private suspend inline fun <reified T> gatewayPost(
         path: String,
         body: String,
@@ -291,7 +287,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
         decryptResp: Boolean = false,
         authorization: String = "",
         acceptCodes: Set<Int> = setOf(1),
-    ): Result<GatewayResponse<T>> = runCatching {
+    ): Result<GatewayResponse<T>> {
         val finalBody = if (encryptBody) LzuCrypto.encryptToHex(body) else body
         val request = Request.Builder()
             .url(GATEWAY + path)
@@ -301,21 +297,14 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                 if (authorization.isNotEmpty()) header("Authorization", authorization)
             }
             .build()
-        client.newDebugTlsCall(request).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
-            val final = if (decryptResp) LzuCrypto.decryptHex(text) else text
-            val gw = json.decodeFromString<GatewayResponse<T>>(final)
-            if (gw.code !in acceptCodes) throw ApiException("${gw.code}: ${gw.message}")
-            gw
-        }
+        return executeGateway(request, decryptResp = decryptResp, acceptCodes = acceptCodes)
     }
 
     private suspend inline fun <reified T> gatewayGet(
         path: String,
         authorization: String = "",
         decryptResp: Boolean = false,
-    ): Result<GatewayResponse<T>> = runCatching {
+    ): Result<GatewayResponse<T>> {
         val request = Request.Builder()
             .url(GATEWAY + path)
             .get()
@@ -324,20 +313,13 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
                 if (decryptResp) header("Transfer-Encrypt", "true")
             }
             .build()
-        client.newDebugTlsCall(request).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
-            val final = if (decryptResp) LzuCrypto.decryptHex(text) else text
-            val gw = json.decodeFromString<GatewayResponse<T>>(final)
-            if (gw.code != 1) throw ApiException("${gw.code}: ${gw.message}")
-            gw
-        }
+        return executeGateway(request, decryptResp = decryptResp)
     }
 
     private suspend inline fun <reified T> gatewayFormPost(
         path: String,
         params: Map<String, String>,
-    ): Result<GatewayResponse<T>> = runCatching {
+    ): Result<GatewayResponse<T>> {
         val form = FormBody.Builder().apply {
             params.forEach { (k, v) -> add(k, v) }
         }.build()
@@ -345,31 +327,22 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
             .url(GATEWAY + path)
             .post(form)
             .build()
-        client.newDebugTlsCall(request).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
-            val gw = json.decodeFromString<GatewayResponse<T>>(text)
-            if (gw.code != 1) throw ApiException("${gw.code}: ${gw.message}")
-            gw
-        }
+        return executeGateway(request)
     }
 
-    private suspend inline fun <reified T> appPost(path: String, token: String, body: String): Result<GatewayResponse<T>> =
-        runCatching {
-            val request = Request.Builder()
-                .url(APPSERVICE + path)
-                .post(body.toRequestBody(mediaType))
-                .header("Authorization", token)
-                .header("Cookie", "eusp_token=$token")
-                .build()
-            client.newDebugTlsCall(request).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}: $text")
-                val gw = json.decodeFromString<GatewayResponse<T>>(text)
-                if (gw.code != 1) throw ApiException("${gw.code}: ${gw.message}")
-                gw
-            }
-        }
+    private suspend inline fun <reified T> appPost(
+        path: String,
+        token: String,
+        body: String,
+    ): Result<GatewayResponse<T>> {
+        val request = Request.Builder()
+            .url(APPSERVICE + path)
+            .post(body.toRequestBody(mediaType))
+            .header("Authorization", token)
+            .header("Cookie", "eusp_token=$token")
+            .build()
+        return executeGateway(request)
+    }
 }
 
 class ApiException(message: String) : Exception(message)

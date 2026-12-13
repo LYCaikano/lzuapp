@@ -1,21 +1,29 @@
 package li.lyc.lzuapp.data.repo
 
-import li.lyc.lzuapp.data.AuthStore
-import li.lyc.lzuapp.data.api.FdmApi
-import li.lyc.lzuapp.data.api.LzuApi
+import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import li.lyc.lzuapp.data.AuthStore
+import li.lyc.lzuapp.data.api.FdmApi
+import li.lyc.lzuapp.data.api.LzuApi
+import li.lyc.lzuapp.util.intOrZero
+import li.lyc.lzuapp.util.runSuspendCatching
+import li.lyc.lzuapp.util.str
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Locale
 import kotlin.math.asin
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.random.Random
 
 /** 查寝任务分类（以任务所在的数组为准，不看 signStatus 数字） */
 enum class FdmCategory(val label: String) {
@@ -23,8 +31,8 @@ enum class FdmCategory(val label: String) {
 }
 
 /** 签到时段解析格式（inSignWindow 热路径复用；SimpleDateFormat 非线程安全，ThreadLocal 隔离） */
-private val signTimeFormat = object : ThreadLocal<java.text.SimpleDateFormat>() {
-    override fun initialValue() = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
+private val signTimeFormat = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue() = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
 }
 
 /** 查寝任务行 */
@@ -171,15 +179,15 @@ class FdmRepository(
             return first
         }
         log("ensureSession: 认证链失败(${first.exceptionOrNull()?.message})，尝试静默重登录")
-        android.util.Log.w("FdmRepo", "fdmLogin failed: ${first.exceptionOrNull()?.message}，尝试静默重登录")
-        if (first.exceptionOrNull() is java.io.IOException) return first
+        Log.w("FdmRepo", "fdmLogin failed: ${first.exceptionOrNull()?.message}，尝试静默重登录")
+        if (first.exceptionOrNull() is IOException) return first
         val s = authStore.current()
         val relogin = courseRepo.login(s.username, s.password, expectedSession = s)
         if (relogin !is LoginResult.Success) {
             log("ensureSession: 静默重登录失败")
             return Result.failure(
                 if (relogin is LoginResult.Failed && relogin.reason == SyncFailReason.NETWORK)
-                    java.io.IOException("无网络")
+                    IOException("无网络")
                 else Exception("登录状态失效")
             )
         }
@@ -199,8 +207,7 @@ class FdmRepository(
     private suspend fun loginLocked(): Result<Unit> {
         val cur = authStore.current()
         if (!cur.isLoggedIn) return Result.failure(Exception("未登录"))
-        return runCatching { fdmApi.fdmLogin(cur.loginToken, cur.gatewayToken, lzuApi) }
-            .onFailure { if (it is CancellationException) throw it }
+        return runSuspendCatching { fdmApi.fdmLogin(cur.loginToken, cur.gatewayToken, lzuApi) }
     }
 
     /**
@@ -212,38 +219,29 @@ class FdmRepository(
     private suspend fun <T> withFdmRetry(
         retryOnNetwork: Boolean = true,
         block: suspend () -> T,
-    ): FdmResult<T> {
-        var authRetried = false
-        var networkAttempts = 0
-        val maxNetworkAttempts = if (retryOnNetwork) 3 else 1
-        while (true) {
-            try {
-                ensureFdmSession().getOrThrow()
-                return FdmResult.Ok(block())
-            } catch (e: CancellationException) {
-                // 协程取消（ViewModel 销毁等）必须向上传播，不能转成错误结果继续重试
-                throw e
-            } catch (e: FdmApi.FdmException) {
-                android.util.Log.w("FdmRepo", "api err auth=${e.isAuth} msg=${e.message}")
-                if (e.isAuth && !authRetried) {
-                    authRetried = true
-                    clearSession()
-                    continue
-                }
-                return FdmResult.Err(e.message ?: "操作失败")
-            } catch (e: java.io.IOException) {
-                android.util.Log.w("FdmRepo", "io err: ${e.message}")
-                networkAttempts++
-                if (networkAttempts < maxNetworkAttempts) {
-                    kotlinx.coroutines.delay(500)
-                    continue
-                }
-                return FdmResult.Err("无网络", SyncFailReason.NETWORK)
-            } catch (e: Exception) {
-                return FdmResult.Err(e.message ?: "操作失败")
+    ): FdmResult<T> = executeWithRetry(
+        retryOnNetwork = retryOnNetwork,
+        isAuthError = { e ->
+            if (e is FdmApi.FdmException) {
+                Log.w("FdmRepo", "api err auth=${e.isAuth} msg=${e.message}")
+                e.isAuth
+            } else false
+        },
+        onAuthError = { clearSession() },
+    ) {
+        ensureFdmSession().getOrThrow()
+        block()
+    }.fold(
+        onSuccess = { FdmResult.Ok(it) },
+        onFailure = { e ->
+            if (e is IOException) {
+                Log.w("FdmRepo", "io err: ${e.message}")
+                FdmResult.Err("无网络", SyncFailReason.NETWORK)
+            } else {
+                FdmResult.Err(e.message ?: "操作失败")
             }
-        }
-    }
+        },
+    )
 
     /**
      * 登录态真实校验（进入查寝页/刷新时调用）：会话在内存不代表服务端有效，
@@ -266,15 +264,16 @@ class FdmRepository(
             }
             if (r.isSuccess) return FdmResult.Ok(Unit)
             val e = r.exceptionOrNull()
-            if (e is java.io.IOException && attempt == 0) {
-                kotlinx.coroutines.delay(500)
+            if (e is CancellationException) throw e
+            if (e is IOException && attempt == 0) {
+                delay(500)
                 return@repeat
             }
             lastErr = e
         }
         return FdmResult.Err(
             lastErr?.message ?: "登录状态失效",
-            if (lastErr is java.io.IOException) SyncFailReason.NETWORK else SyncFailReason.LOGIN,
+            if (lastErr is IOException) SyncFailReason.NETWORK else SyncFailReason.LOGIN,
         )
     }
 
@@ -378,11 +377,11 @@ class FdmRepository(
         val photoTip = (this["photograph"] as? JsonArray)?.firstOrNull()
             ?.let { (it as? JsonObject)?.str("content") }.orEmpty()
         return FdmTaskDetail(
-            signMode = num("signMode"),
-            isPhoto = num("isPhoto") == 1,
+            signMode = intOrZero("signMode"),
+            isPhoto = intOrZero("isPhoto") == 1,
             photoTip = photoTip,
             fences = fences,
-            allowOutOfFence = num("signCondition") == 1,
+            allowOutOfFence = intOrZero("signCondition") == 1,
             signInstanceWid = str("signInstanceWid"),
             taskName = str("taskName"),
             senderUserName = str("senderUserName"),
@@ -404,19 +403,13 @@ class FdmRepository(
     }
 
     private fun JsonObject.toStats() = FdmStats(
-        totalSignNum = num("totalSignNum"),
-        signNum = num("signNum"),
-        unSignNum = num("unSignNum"),
-        leaveNum = num("leaveNum"),
-        registerLeaveNum = num("registerLeaveNum"),
+        totalSignNum = intOrZero("totalSignNum"),
+        signNum = intOrZero("signNum"),
+        unSignNum = intOrZero("unSignNum"),
+        leaveNum = intOrZero("leaveNum"),
+        registerLeaveNum = intOrZero("registerLeaveNum"),
         stuName = (this["stuInfo"] as? JsonObject)?.str("stuName").orEmpty(),
     )
-
-    private fun JsonObject.str(key: String): String =
-        (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
-
-    private fun JsonObject.num(key: String): Int =
-        (this[key] as? JsonPrimitive)?.intOrNull ?: 0
 
     companion object {
         /** haversine 球面距离（米），地球半径 6371004m */
@@ -441,8 +434,8 @@ class FdmRepository(
          * 均匀取面积（r 开方），移植自 fudaomao-auto-check-in run.py random_point_in_fence。
          */
         fun randomPointInFence(fence: FdmFence): DoubleArray {
-            val r = fence.radius * 0.8 * sqrt(java.util.Random().nextDouble())
-            val theta = java.util.Random().nextDouble() * 2 * Math.PI
+            val r = fence.radius * 0.8 * sqrt(Random.nextDouble())
+            val theta = Random.nextDouble() * 2 * Math.PI
             val dLat = r * cos(theta) / 111320.0
             val latCos = cos(Math.toRadians(fence.latitude))
             val dLng = r * sin(theta) / (111320.0 * (if (latCos == 0.0) 1e-9 else latCos))

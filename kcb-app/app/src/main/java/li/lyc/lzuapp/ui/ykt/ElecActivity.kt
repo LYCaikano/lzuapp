@@ -1,51 +1,53 @@
 package li.lyc.lzuapp.ui.ykt
 
 import android.annotation.SuppressLint
-import android.content.Intent
+import android.graphics.Bitmap
+import android.net.http.SslError
 import android.os.Bundle
 import android.util.Log
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
+import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
-import androidx.lifecycle.Lifecycle
-import li.lyc.lzuapp.KcbApplication
-import li.lyc.lzuapp.data.repo.YktRepository
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import li.lyc.lzuapp.BuildConfig
+import li.lyc.lzuapp.KcbApplication
+import li.lyc.lzuapp.data.repo.YktRepository
+import li.lyc.lzuapp.util.viewModelFactory
+import java.io.ByteArrayInputStream
 
 private const val TAG = "ElecWV"
 
 /**
- * 白屏修复注入（已实测定位）：本机 WebView 对 `translateZ(0)`/`matrix3d` 这类
- * 强制 GPU 合成层的 transform 渲染失败——合成层内容不上屏，校付宝 H5 的 iScroll
- * 滚动容器正好用它，导致整页只剩背景。注入 MutationObserver 把内联样式里的
- * translateZ 剥掉（matrix3d 退化为等价 2D matrix），iScroll 滚动时反复重设
- * transform 也会被持续清理。stylesheet !important 压不住内联样式，只能这么干。
+ * 白屏修复注入：部分设备 WebView 对 `translateZ(0)`/`matrix3d` 这类强制 GPU 合成层的
+ * transform 渲染异常，导致校付宝 H5 的 iScroll 滚动容器只剩背景。注入 MutationObserver
+ * 剥除内联样式里的 translateZ（matrix3d 退化为等价 2D matrix）。
  */
 internal val ANTI_GPU_LAYER_JS = """
     (function(){
@@ -87,19 +89,12 @@ data class ElecUiState(
     val pageError: String? = null,
 )
 
-class ElecViewModelFactory(private val repo: YktRepository) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return ElecViewModel(repo) as T
-    }
-}
-
 class ElecViewModel(private val repo: YktRepository) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ElecUiState())
     val uiState: StateFlow<ElecUiState> = _uiState.asStateFlow()
 
-    private var loadJob: kotlinx.coroutines.Job? = null
+    private var loadJob: Job? = null
 
     /**
      * 进入页面：已签好 URL 则不重签（ST 一次性，且校付宝会话靠 WebView Cookie 维持，
@@ -136,24 +131,15 @@ class ElecViewModel(private val repo: YktRepository) : ViewModel() {
 
 /**
  * 宿舍电费页：内嵌校付宝官方 H5（与官方 App 同一入口、同一会话机制）。
- * 官方的「5.6.7.8.14研究生及本科26.27.28公寓」「其他楼栋」两个板块都在该页内。
- *
- * 注意：本页特意用**纯 View 的独立 Activity**（而非 Compose AndroidView）——
- * 实测本机（OPlus CPH2723 + Chrome 153 WebView）Compose 内嵌的 WebView 加载
- * 远程页面时合成器一帧都不上屏（邮箱那种 loadData 静态页除外），同一进程里
- * 纯 View 树加载同 URL 完全正常；官方 App 也是独立 H5Activity，同理。
- * 首次使用页面会自动跳统一身份认证登录一次，之后凭 WebView Cookie 静默。
+ * 采用独立纯 View Activity 以规避部分设备 Compose 内嵌远程 WebView 不渲染的问题。
  */
 class ElecActivity : ComponentActivity() {
 
     private val vm: ElecViewModel by viewModels {
-        ElecViewModelFactory((application as KcbApplication).container.yktRepository)
+        viewModelFactory { ElecViewModel((application as KcbApplication).container.yktRepository) }
     }
-    private val authStore by lazy { (application as KcbApplication).container.authStore }
 
-    /** 跟随 App 内主题设置（设置-深色模式），而非系统 uiMode */
-    private var night: Boolean = false
-
+    private lateinit var palette: WebChromePalette
     private var webView: WebView? = null
     private lateinit var webContainer: FrameLayout
     private lateinit var loadingView: LinearLayout
@@ -165,18 +151,7 @@ class ElecActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // AuthStore 是进程级单例且 MainActivity 已读过，first() 走内存缓存立即可得
-        val mode = li.lyc.lzuapp.theme.ThemeMode.fromStorage(
-            kotlinx.coroutines.runBlocking { authStore.current().themeMode },
-        )
-        night = when (mode) {
-            li.lyc.lzuapp.theme.ThemeMode.SYSTEM ->
-                resources.configuration.uiMode and
-                    android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
-                    android.content.res.Configuration.UI_MODE_NIGHT_YES
-            li.lyc.lzuapp.theme.ThemeMode.LIGHT -> false
-            li.lyc.lzuapp.theme.ThemeMode.DARK -> true
-        }
+        palette = resolveWebChromePalette()
         buildContent()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -197,134 +172,67 @@ class ElecActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        webView?.let { wv ->
-            (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.stopLoading()
-            wv.loadUrl("about:blank")
-            wv.destroy()
-        }
+        destroyWebViewSafely(webView)
         webView = null
         super.onDestroy()
     }
 
-    // ---------- UI ----------
-
-    private fun dp(v: Int): Int = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics,
-    ).toInt()
-
     private fun buildContent() {
-        // 主题色：跟随系统深浅色（App 内自定义主题色不影响 H5 容器页，用中性色）
-        val bg = if (night) 0xFF0F1419.toInt() else 0xFFF8FAFC.toInt()
-        val textColor = if (night) 0xFFE6E8EB.toInt() else 0xFF1A1A1A.toInt()
-        val subTextColor = if (night) 0xFF9AA0A6.toInt() else 0xFF5F6368.toInt()
-
-        val root = FrameLayout(this)
-
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        // 顶栏：返回 + 标题（与 Compose 页的观感对齐）
-        val topBar = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56))
-            setBackgroundColor(bg)
-        }
-        val backBtn = ImageButton(this).apply {
-            setImageResource(li.lyc.lzuapp.R.drawable.ic_arrow_back_24)
-            setColorFilter(textColor)
-            contentDescription = "返回"
-            background = null
-            layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.START or Gravity.CENTER_VERTICAL)
-            setOnClickListener { onBackPressedDispatcher.onBackPressed() }
-        }
-        val title = TextView(this).apply {
-            text = "宿舍电费"
-            textSize = 20f
-            setTextColor(textColor)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_VERTICAL,
-            ).apply { marginStart = dp(56) }
-        }
-        topBar.addView(backBtn)
-        topBar.addView(title)
-        column.addView(topBar)
-
-        val webContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        this.webContainer = webContainer
-        column.addView(webContainer)
-        root.addView(column)
+        val chrome = createWebChromeViews("宿舍电费", palette)
+        webContainer = chrome.webContainer
 
         // 加载中覆盖层
         loadingView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(bg)
-            val pb = ProgressBar(this@ElecActivity)
-            addView(pb, LinearLayout.LayoutParams(dp(32), dp(32)))
+            setBackgroundColor(palette.background)
+            addView(ProgressBar(this@ElecActivity), LinearLayout.LayoutParams(dpToPx(32), dpToPx(32)))
             val tv = TextView(this@ElecActivity).apply {
                 text = "正在校验登录状态…"
                 textSize = 13f
-                setTextColor(subTextColor)
+                setTextColor(palette.onSurfaceVariant)
             }
-            addView(tv, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(8) })
+            addView(
+                tv,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dpToPx(8) },
+            )
         }
-        root.addView(loadingView, FrameLayout.LayoutParams(-1, -1))
+        chrome.root.addView(loadingView, FrameLayout.LayoutParams(-1, -1))
 
         // 致命错误覆盖层（登录态失效等）
         errorText = TextView(this)
-        errorView = makeErrorOverlay(errorText, bg) { vm.retry() }
-        root.addView(errorView, FrameLayout.LayoutParams(-1, -1))
+        errorView = makeErrorOverlay(errorText) { vm.retry() }
+        chrome.root.addView(errorView, FrameLayout.LayoutParams(-1, -1))
 
         // 页内错误覆盖层（主框架加载失败；WebView 保留在背景）
         pageErrorText = TextView(this)
-        pageErrorView = makeErrorOverlay(pageErrorText, bg) { vm.retry() }
-        root.addView(pageErrorView, FrameLayout.LayoutParams(-1, -1))
+        pageErrorView = makeErrorOverlay(pageErrorText) { vm.retry() }
+        chrome.root.addView(pageErrorView, FrameLayout.LayoutParams(-1, -1))
 
-        setContentView(root)
-
-        // 状态栏/导航栏 insets（targetSdk 36 强制 edge-to-edge）+ 系统栏图标深浅
-        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
-        androidx.core.view.WindowInsetsControllerCompat(window, root).apply {
-            isAppearanceLightStatusBars = !night
-            isAppearanceLightNavigationBars = !night
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(topBar) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.statusBars())
-            v.setPadding(0, bars.top, 0, 0)
-            v.layoutParams = v.layoutParams.apply { height = dp(56) + bars.top }
-            insets
-        }
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
-            v.setPadding(0, 0, 0, bars.bottom)
-            insets
-        }
+        setContentView(chrome.root)
 
         loadingView.visibility = View.VISIBLE
         errorView.visibility = View.GONE
         pageErrorView.visibility = View.GONE
     }
 
-    private fun makeErrorOverlay(tv: TextView, bg: Int, onRetry: () -> Unit): LinearLayout {
-        val textColor = if (night) 0xFFE6E8EB.toInt() else 0xFF1A1A1A.toInt()
-        return LinearLayout(this).apply {
+    private fun makeErrorOverlay(tv: TextView, onRetry: () -> Unit): LinearLayout =
+        LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(bg)
-            tv.setTextColor(textColor)
+            setBackgroundColor(palette.background)
+            tv.setTextColor(palette.onBackground)
             tv.gravity = Gravity.CENTER
             addView(tv, LinearLayout.LayoutParams(-2, -2))
             val btn = Button(this@ElecActivity).apply {
                 text = "重试"
                 setOnClickListener { onRetry() }
             }
-            addView(btn, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(12) })
+            addView(btn, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpToPx(12) })
         }
-    }
 
     private fun render(state: ElecUiState) {
         loadingView.visibility = if (state.loading) View.VISIBLE else View.GONE
@@ -349,13 +257,8 @@ class ElecActivity : ComponentActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(url: String) {
-        webView?.let { wv ->
-            (wv.parent as? ViewGroup)?.removeView(wv)
-            wv.destroy()
-        }
+        destroyWebViewSafely(webView)
         val wv = WebView(this).apply {
-            // 对齐官方 H5Activity（com.hzsun.utility.t0.f + H5Activity 初始化）：
-            // 官方配置在该手机上已验证可完整跑通校付宝链路，逐项照搬
             settings.apply {
                 @Suppress("DEPRECATION")
                 savePassword = false
@@ -367,14 +270,15 @@ class ElecActivity : ComponentActivity() {
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 domStorageEnabled = true
-                allowFileAccess = true
+                allowFileAccess = false
+                allowContentAccess = false
                 allowFileAccessFromFileURLs = false
                 allowUniversalAccessFromFileURLs = false
-                cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+                cacheMode = WebSettings.LOAD_NO_CACHE
                 @Suppress("DEPRECATION")
                 databaseEnabled = true
                 // 官方 UA 后缀：校付宝/瑞数可能按 UA 判别宿主环境
-                userAgentString = userAgentString + " lzdx_ua JHZF_LZDXAPP"
+                userAgentString = "$userAgentString lzdx_ua JHZF_LZDXAPP"
             }
             clearCache(true)
             clearFormData()
@@ -383,11 +287,12 @@ class ElecActivity : ComponentActivity() {
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(this, true)
-            webChromeClient = object : android.webkit.WebChromeClient() {
-                // 校付宝/瑞数的 JS 报错、未捕获异常会以 console ERROR 走这里；INFO/LOG 太吵不收
-                override fun onConsoleMessage(msg: android.webkit.ConsoleMessage): Boolean {
-                    if (msg.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.WARNING ||
-                        msg.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
+                    if (BuildConfig.DEBUG && (
+                            msg.messageLevel() == ConsoleMessage.MessageLevel.WARNING ||
+                                msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR
+                            )
                     ) {
                         val src = msg.sourceId()?.substringAfterLast('/')
                         Log.w(TAG, "console[${msg.messageLevel()}] ${msg.message()} (@$src:${msg.lineNumber()})")
@@ -396,80 +301,59 @@ class ElecActivity : ComponentActivity() {
                 }
 
                 override fun onReceivedTitle(view: WebView, title: String?) {
-                    Log.d(TAG, "onReceivedTitle: $title url=${view.url}")
+                    webDebugLog(TAG, "onReceivedTitle: $title url=${redactUrlForLog(view.url)}")
                 }
             }
             webViewClient = object : WebViewClient() {
                 // 瑞数挑战死循环检测：按 host+path（去 query）计主框架连续 4xx。
-                // 挑战页 reload 常换时间戳参数，按完整 URL 计数会被 onPageStarted 清零而永不触发
                 private var lastHttpErrorKey: String? = null
                 private var httpErrorCount = 0
 
-                private fun hostPath(url: String?): String? = url?.let {
+                private fun hostPath(raw: String?): String? = raw?.let {
                     runCatching {
-                        val u = android.net.Uri.parse(it)
+                        val u = it.toUri()
                         "${u.host.orEmpty()}${u.path.orEmpty()}"
                     }.getOrNull()
                 }
 
                 override fun shouldOverrideUrlLoading(
-                    view: WebView, request: WebResourceRequest,
+                    view: WebView,
+                    request: WebResourceRequest,
                 ): Boolean {
                     val u = request.url
                     val str = u.toString()
-                    // 对齐官方 u2.shouldOverrideUrlLoading：支付/唤起类 scheme 跳外部 App
-                    if (str.startsWith("weixin://") || str.startsWith("alipays://") ||
-                        str.startsWith("pay.xiaofubao.com://")
-                    ) {
-                        Log.i(TAG, "shouldOverride→外部App: $str")
-                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, u)) }
-                        return true
-                    }
                     // 微信 MWEB 收银台：必须带校付宝 Referer，否则微信侧直接报错页
                     if (str.startsWith(WX_MWEB_PREFIX)) {
-                        Log.i(TAG, "shouldOverride→MWEB带Referer: $str")
+                        webDebugLog(TAG, "shouldOverride→MWEB带Referer: ${redactUrlForLog(str)}")
                         view.loadUrl(str, WX_MWEB_HEADERS)
                         return true
                     }
-                    // 电话拨号盘
-                    if (u.scheme == "tel") {
-                        Log.i(TAG, "shouldOverride→拨号: $str")
-                        runCatching { startActivity(Intent(Intent.ACTION_DIAL, u)) }
-                        return true
-                    }
-                    // 其余非 http(s) scheme（intent:// 等）：外部兜底打开，防 ERR_UNKNOWN_URL_SCHEME 白屏
+                    // 非 http(s) scheme（支付唤起/拨号等）：安全校验后交由外部应用
                     if (u.scheme != "http" && u.scheme != "https") {
-                        Log.w(TAG, "shouldOverride→非http(s)外部兜底: $str")
-                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, u)) }
+                        webDebugLog(TAG, "shouldOverride→外部协议: ${u.scheme}")
+                        openExternalUriSafely(u)
                         return true
                     }
-                    // http/https 一律在 WebView 内加载（官方无域名白名单；
-                    // 自建白名单 + 非 https 劫持外部打开会导致中间跳被吞后白屏）
-                    Log.d(TAG, "shouldOverride→页内加载: $str")
+                    webDebugLog(TAG, "shouldOverride→页内加载: ${redactUrlForLog(str)}")
                     return false
                 }
 
                 override fun shouldInterceptRequest(
-                    view: WebView, request: WebResourceRequest,
+                    view: WebView,
+                    request: WebResourceRequest,
                 ): WebResourceResponse? {
-                    // res.wx.qq.com 的 jweixin 在本机网络下连接挂死（20s+ 才超时），阻塞整页渲染；
-                    // 它只在微信环境内有用（QHIT_EDU 平台 executeWxJssdkConfig 直接 return），置空安全
+                    // res.wx.qq.com 的 jweixin 在非微信环境下会阻塞渲染且无需执行，直接置空返回
                     if (request.url.host == "res.wx.qq.com" &&
                         request.url.path.orEmpty().startsWith("/open/js/jweixin")
                     ) {
-                        Log.d(TAG, "拦截 jweixin: ${request.url}")
-                        return WebResourceResponse(
-                            "text/javascript", "utf-8", java.io.ByteArrayInputStream(ByteArray(0)),
-                        )
+                        webDebugLog(TAG, "拦截 jweixin")
+                        return WebResourceResponse("text/javascript", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
                     return super.shouldInterceptRequest(view, request)
                 }
 
-                override fun onPageStarted(
-                    view: WebView, url: String?, favicon: android.graphics.Bitmap?,
-                ) {
-                    Log.d(TAG, "onPageStarted: $url")
-                    // 主框架换了页面（host+path 不同）才清零；同页 reload 换 query 参数不清零
+                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    webDebugLog(TAG, "onPageStarted: ${redactUrlForLog(url)}")
                     if (hostPath(url) != lastHttpErrorKey) {
                         lastHttpErrorKey = null
                         httpErrorCount = 0
@@ -477,29 +361,34 @@ class ElecActivity : ComponentActivity() {
                 }
 
                 override fun onPageFinished(view: WebView, url: String?) {
-                    Log.d(TAG, "onPageFinished: $url title=${view.title}")
-                    // 剥离 GPU 合成层 transform，否则本机白屏（见 ANTI_GPU_LAYER_JS 注释）
+                    webDebugLog(TAG, "onPageFinished: ${redactUrlForLog(url)} title=${view.title}")
                     view.evaluateJavascript(ANTI_GPU_LAYER_JS, null)
                 }
 
                 override fun onReceivedError(
-                    view: WebView, request: WebResourceRequest, error: WebResourceError,
+                    view: WebView,
+                    request: WebResourceRequest,
+                    error: WebResourceError,
                 ) {
-                    Log.w(TAG, "onReceivedError main=${request.isForMainFrame} code=${error.errorCode} desc=${error.description} url=${request.url}")
+                    webDebugLog(
+                        TAG,
+                        "onReceivedError main=${request.isForMainFrame} code=${error.errorCode} url=${redactUrlForLog(request.url.toString())}",
+                    )
                     if (request.isForMainFrame) {
                         vm.onPageError("页面加载失败，请检查网络后重试")
                     }
                 }
 
                 override fun onReceivedHttpError(
-                    view: WebView, request: WebResourceRequest,
-                    errorResponse: android.webkit.WebResourceResponse,
+                    view: WebView,
+                    request: WebResourceRequest,
+                    errorResponse: WebResourceResponse,
                 ) {
                     val code = errorResponse.statusCode
-                    Log.w(TAG, "onReceivedHttpError main=${request.isForMainFrame} status=$code url=${request.url}")
-                    // 瑞数防护挑战（412 等 4xx）正常每页只出现一次，页面 JS 设 cookie 后
-                    // 自动 reload 即恢复；同一页面（host+path）连续 ≥3 次 4xx = 挑战死循环，
-                    // 页面只剩永久白屏，须弹错误覆盖层给用户重试出口
+                    webDebugLog(
+                        TAG,
+                        "onReceivedHttpError main=${request.isForMainFrame} status=$code url=${redactUrlForLog(request.url.toString())}",
+                    )
                     if (!request.isForMainFrame) return
                     if (code in 400..499) {
                         val key = hostPath(request.url.toString())
@@ -511,7 +400,6 @@ class ElecActivity : ComponentActivity() {
                         }
                         if (httpErrorCount >= 3) {
                             httpErrorCount = 0
-                            Log.e(TAG, "主框架 4xx 死循环: $key")
                             vm.onPageError("页面防护校验未通过，请重试")
                         }
                     }
@@ -520,19 +408,18 @@ class ElecActivity : ComponentActivity() {
                 @SuppressLint("WebViewClientOnReceivedSslError")
                 override fun onReceivedSslError(
                     view: WebView,
-                    handler: android.webkit.SslErrorHandler,
-                    error: android.net.http.SslError,
+                    handler: SslErrorHandler,
+                    error: SslError,
                 ) {
                     // 保留宿舍电费原有的证书放行，不纳入全局 SSL 调试开关。
-                    Log.w(TAG, "onReceivedSslError→proceed: ${error.url} primary=${error.primaryError}")
+                    webDebugLog(TAG, "onReceivedSslError→proceed: ${redactUrlForLog(error.url)} primary=${error.primaryError}")
                     handler.proceed()
                 }
             }
-            Log.i(TAG, "WebView created UA=${settings.userAgentString}")
         }
         webContainer.addView(wv, FrameLayout.LayoutParams(-1, -1))
         webView = wv
-        Log.i(TAG, "loadUrl: $url")
+        webDebugLog(TAG, "loadUrl: ${redactUrlForLog(url)}")
         wv.loadUrl(url)
     }
 }

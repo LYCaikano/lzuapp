@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ensureActive
@@ -21,6 +22,7 @@ import kotlinx.coroutines.launch
 import li.lyc.lzuapp.KcbApplication
 import li.lyc.lzuapp.MainActivity
 import li.lyc.lzuapp.R
+import li.lyc.lzuapp.data.repo.NetRepository.AutoLoginOutcome
 
 /**
  * 校园网自动登录短时前台服务：仅在一次认证期间存活（几秒），
@@ -51,6 +53,7 @@ class NetAuthService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val repository by lazy { (application as KcbApplication).container.netRepository }
+    private var activeJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -59,29 +62,28 @@ class NetAuthService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         showForeground("正在登录校园网…")
-        scope.launch {
-            val msg = repository.ensureOnline(repository.wifiNetwork())
+        if (activeJob?.isActive == true) return START_NOT_STICKY
+        activeJob = scope.launch {
+            val outcome = repository.ensureOnline(repository.wifiNetwork())
             ensureActive()
             val wifiGone = repository.wifiNetwork() == null
-            when {
-                // 认证途中手动断开 Wi-Fi：静默撤掉通知，不打扰
-                wifiGone && !msg.startsWith("已") && !msg.startsWith("该 IP") ->
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                // 认证期间用户关闭了开关/清了凭据：静默
-                msg.startsWith("自动登录已关闭") || msg.startsWith("未配置上网账号") ->
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                // 成功（含已在线）：短时展示后自动消失
-                msg.startsWith("已") || msg.startsWith("该 IP") -> {
+            when (outcome) {
+                is AutoLoginOutcome.Silent -> stopForeground(STOP_FOREGROUND_REMOVE)
+                is AutoLoginOutcome.Success -> {
                     stopForeground(STOP_FOREGROUND_DETACH)
-                    showResult(msg, autoDismiss = true)
+                    showResult(outcome.message, autoDismiss = true)
                 }
-                // 失败：留通知（可划掉）
-                else -> {
-                    stopForeground(STOP_FOREGROUND_DETACH)
-                    showResult(msg, autoDismiss = false)
+                is AutoLoginOutcome.Failed -> {
+                    if (wifiGone) {
+                        // 认证途中手动断开 Wi-Fi：静默撤掉通知，不打扰
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } else {
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                        showResult(outcome.message, autoDismiss = false)
+                    }
                 }
             }
-            stopSelf()
+            stopSelf(startId)
         }
         return START_NOT_STICKY
     }

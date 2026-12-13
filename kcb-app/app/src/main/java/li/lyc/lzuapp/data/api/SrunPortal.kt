@@ -4,12 +4,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
+import li.lyc.lzuapp.util.sha1Hex
+import li.lyc.lzuapp.util.strOrNull
+import li.lyc.lzuapp.util.toHexString
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -32,20 +32,16 @@ class SrunPortal(
 
     // ---------- 加解密 ----------
 
-    private object SrunCrypto {
+    internal object SrunCrypto {
         private const val ALPHA = "LVoJPiCN2R8G90yg+hmFHuacZ1OWMnrsSTXkYpUq/3dlbfKwv6xztjI7DeBE45QA"
-        private const val B64STD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
-        private fun ByteArray.toHex() = joinToString("") { "%02x".format(it) }
 
         fun hmacMd5Hex(key: String, msg: String): String {
             val mac = Mac.getInstance("HmacMD5")
             mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacMD5"))
-            return mac.doFinal(msg.toByteArray(Charsets.UTF_8)).toHex()
+            return mac.doFinal(msg.toByteArray(Charsets.UTF_8)).toHexString()
         }
 
-        fun sha1Hex(s: String): String =
-            MessageDigest.getInstance("SHA-1").digest(s.toByteArray(Charsets.UTF_8)).toHex()
+        fun sha1(s: String): String = sha1Hex(s)
 
         /** 用户信息使用 XXTEA 变体编码（标准 delta，32 位掩码，长度附尾）。 */
         fun xxteaEncode(data: String, key: String): ByteArray {
@@ -104,27 +100,32 @@ class SrunPortal(
             return v
         }
 
-        /** 标准 Base64 编码后替换为自定义字母表。 */
+        /** 直接使用深澜自定义 Base64 字母表编码。 */
         fun b64Custom(raw: ByteArray): String {
-            val sb = StringBuilder()
+            val sb = StringBuilder((raw.size + 2) / 3 * 4)
             var i = 0
             while (i + 3 <= raw.size) {
-                val n = (raw[i].toInt() and 0xFF shl 16) or (raw[i + 1].toInt() and 0xFF shl 8) or (raw[i + 2].toInt() and 0xFF)
-                sb.append(B64STD[n ushr 18]).append(B64STD[(n ushr 12) and 63])
-                    .append(B64STD[(n ushr 6) and 63]).append(B64STD[n and 63])
+                val n = ((raw[i].toInt() and 0xFF) shl 16) or
+                    ((raw[i + 1].toInt() and 0xFF) shl 8) or
+                    (raw[i + 2].toInt() and 0xFF)
+                sb.append(ALPHA[n ushr 18])
+                    .append(ALPHA[(n ushr 12) and 63])
+                    .append(ALPHA[(n ushr 6) and 63])
+                    .append(ALPHA[n and 63])
                 i += 3
             }
             when (raw.size - i) {
                 1 -> {
-                    val n = raw[i].toInt() and 0xFF shl 16
-                    sb.append(B64STD[n ushr 18]).append(B64STD[(n ushr 12) and 63]).append("==")
+                    val n = (raw[i].toInt() and 0xFF) shl 16
+                    sb.append(ALPHA[n ushr 18]).append(ALPHA[(n ushr 12) and 63]).append("==")
                 }
                 2 -> {
-                    val n = (raw[i].toInt() and 0xFF shl 16) or (raw[i + 1].toInt() and 0xFF shl 8)
-                    sb.append(B64STD[n ushr 18]).append(B64STD[(n ushr 12) and 63]).append(B64STD[(n ushr 6) and 63]).append('=')
+                    val n = ((raw[i].toInt() and 0xFF) shl 16) or ((raw[i + 1].toInt() and 0xFF) shl 8)
+                    sb.append(ALPHA[n ushr 18]).append(ALPHA[(n ushr 12) and 63])
+                        .append(ALPHA[(n ushr 6) and 63]).append('=')
                 }
             }
-            return sb.toString().map { c -> if (c == '=') '=' else ALPHA[B64STD.indexOf(c)] }.joinToString("")
+            return sb.toString()
         }
 
         /** 转义 JSON 字符串并保留非 ASCII 字符。 */
@@ -160,16 +161,13 @@ class SrunPortal(
 
     /** 门户扁平 JSON 响应；ok=error=="ok"；alreadyOnline=该 IP 已在线 */
     data class PortalResult(val raw: JsonObject) {
-        val error: String? get() = raw.str("error")
-        val errorMsg: String? get() = raw.str("error_msg")
-        val ecode: String? get() = raw.str("ecode")
-        val sucMsg: String? get() = raw.str("suc_msg")
+        val error: String? get() = raw.strOrNull("error")
+        val errorMsg: String? get() = raw.strOrNull("error_msg")
+        val ecode: String? get() = raw.strOrNull("ecode")
+        val sucMsg: String? get() = raw.strOrNull("suc_msg")
         val ok: Boolean get() = error == "ok"
         val alreadyOnline: Boolean get() = errorMsg == "ip_already_online_error"
-        fun str(key: String): String? = raw.str(key)
-
-        private fun JsonObject.str(k: String): String? =
-            (this[k] as? JsonPrimitive)?.contentOrNull
+        fun str(key: String): String? = raw.strOrNull(key)
     }
 
     /** 查询在线状态响应（rad_user_info） */
@@ -207,35 +205,35 @@ class SrunPortal(
     /** 查询当前 IP 在线状态（未在线 error=not_online_error） */
     suspend fun status(): NetStatus = withContext(Dispatchers.IO) {
         val r = get("/cgi-bin/rad_user_info", emptyMap())
-        if ((r["error"] as? JsonPrimitive)?.contentOrNull == "ok") {
+        if (r.strOrNull("error") == "ok") {
             NetStatus(
                 online = true,
-                username = r.str("user_name").orEmpty(),
-                domain = r.str("domain").orEmpty(),
-                onlineIp = r.str("online_ip").orEmpty(),
-                usedBytes = r.str("sum_bytes")?.toLongOrNull() ?: 0L,
+                username = r.strOrNull("user_name").orEmpty(),
+                domain = r.strOrNull("domain").orEmpty(),
+                onlineIp = r.strOrNull("online_ip").orEmpty(),
+                usedBytes = r.strOrNull("sum_bytes")?.toLongOrNull() ?: 0L,
             )
         } else {
-            NetStatus(online = false, errorMsg = r.str("error_msg").orEmpty())
+            NetStatus(online = false, errorMsg = r.strOrNull("error_msg").orEmpty())
         }
     }
 
     /** 登录。[username] 已含域后缀（校园网账号无后缀，eLearning 加 @study）。 */
     suspend fun login(username: String, password: String): PortalResult = withContext(Dispatchers.IO) {
         val ch = get("/cgi-bin/get_challenge", mapOf("username" to username, "ip" to ""))
-        if ((ch["error"] as? JsonPrimitive)?.contentOrNull != "ok") {
+        if (ch.strOrNull("error") != "ok") {
             return@withContext PortalResult(ch)
         }
-        val token = (ch["challenge"] as? JsonPrimitive)?.contentOrNull
+        val token = ch.strOrNull("challenge")
             ?: throw PortalException("门户响应缺少 challenge")
-        val ip = (ch["client_ip"] as? JsonPrimitive)?.contentOrNull
-            ?: (ch["online_ip"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val ip = ch.strOrNull("client_ip")
+            ?: ch.strOrNull("online_ip").orEmpty()
 
         val hmd5 = SrunCrypto.hmacMd5Hex(token, password)
         val info = SrunCrypto.encodeInfo(username, password, ip, acId, token)
         val n = "200"
         val type = "1"
-        val chksum = SrunCrypto.sha1Hex(
+        val chksum = SrunCrypto.sha1(
             token + username + token + hmd5 + token + acId + token + ip + token + n + token + type + token + info
         )
         PortalResult(
@@ -264,14 +262,14 @@ class SrunPortal(
      */
     suspend fun logout(fallbackUsername: String): PortalResult = withContext(Dispatchers.IO) {
         val info = get("/cgi-bin/rad_user_info", emptyMap())
-        if ((info["error"] as? JsonPrimitive)?.contentOrNull != "ok") {
+        if (info.strOrNull("error") != "ok") {
             return@withContext PortalResult(info)
         }
-        val ip = (info["online_ip"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-        val username = (info["user_name"] as? JsonPrimitive)?.contentOrNull ?: fallbackUsername
+        val ip = info.strOrNull("online_ip").orEmpty()
+        val username = info.strOrNull("user_name") ?: fallbackUsername
         val ts = (System.currentTimeMillis() / 1000).toString()
         val unbind = "1"
-        val sign = SrunCrypto.sha1Hex(ts + username + ip + unbind + ts)
+        val sign = SrunCrypto.sha1(ts + username + ip + unbind + ts)
         PortalResult(
             get(
                 "/cgi-bin/rad_user_dm", linkedMapOf(
@@ -280,6 +278,4 @@ class SrunPortal(
             ),
         )
     }
-
-    private fun JsonObject.str(k: String): String? = (this[k] as? JsonPrimitive)?.contentOrNull
 }

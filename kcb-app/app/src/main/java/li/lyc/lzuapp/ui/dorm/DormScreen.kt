@@ -1,32 +1,26 @@
 package li.lyc.lzuapp.ui.dorm
 
-import li.lyc.lzuapp.net.newDebugTlsCall
-
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
-import androidx.core.location.LocationManagerCompat
-import android.media.ExifInterface
-import android.net.Uri
-import android.os.Build
 import android.os.Looper
 import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,13 +32,11 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -58,8 +50,6 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -74,6 +64,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -88,34 +79,44 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.location.LocationManagerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import li.lyc.lzuapp.KcbApplication
-import li.lyc.lzuapp.data.repo.FdmCategory
-import li.lyc.lzuapp.data.repo.FdmDayTasks
-import li.lyc.lzuapp.data.repo.FdmRepository
-import li.lyc.lzuapp.data.repo.FdmTask
-import li.lyc.lzuapp.util.GeoTransform
+import com.amap.api.location.AMapLocationClient
+import com.amap.api.location.AMapLocationClientOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.OkHttpClient
+import li.lyc.lzuapp.BuildConfig
+import li.lyc.lzuapp.KcbApplication
+import li.lyc.lzuapp.data.repo.FdmCategory
+import li.lyc.lzuapp.data.repo.FdmDayTasks
+import li.lyc.lzuapp.data.repo.FdmRepository
+import li.lyc.lzuapp.data.repo.FdmStats
+import li.lyc.lzuapp.data.repo.FdmTask
+import li.lyc.lzuapp.net.newDebugTlsCall
+import li.lyc.lzuapp.theme.AppSemanticColors
+import li.lyc.lzuapp.ui.common.AppSurfaceCard
+import li.lyc.lzuapp.ui.common.LoadingStateBox
+import li.lyc.lzuapp.ui.common.StatusBadge
+import li.lyc.lzuapp.util.GeoTransform
+import li.lyc.lzuapp.util.PhotoCodec
 import okhttp3.Request
 import org.osmdroid.util.GeoPoint
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Calendar
 import kotlin.coroutines.resume
-import kotlin.math.max
 import kotlin.math.roundToInt
 
-/** 已签到绿（深/浅色各一） */
+/** 已签到绿（跟随 App 实际深浅色主题） */
 private val SignedGreen: Color
-    @Composable get() = if (isSystemInDarkTheme()) Color(0xFF81C784) else Color(0xFF2E7D32)
+    @Composable get() = AppSemanticColors.success
 
 /**
  * 查寝主页：当前任务 + 打卡卡片（地图/拍照/签到） + 本月统计 + 本月记录。
@@ -202,7 +203,7 @@ fun DormScreen(
         val f = photoFile
         if (ok && f != null) {
             scope.launch {
-                val r = withContext(Dispatchers.IO) { compressPhoto(f) }
+                val r = withContext(Dispatchers.IO) { PhotoCodec.decodeAndCompress(f) }
                 if (r != null) vm.onPhoto(r.first, r.second)
                 f.delete()
             }
@@ -222,7 +223,7 @@ fun DormScreen(
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             scope.launch {
-                val r = withContext(Dispatchers.IO) { compressPhoto(context, uri) }
+                val r = withContext(Dispatchers.IO) { PhotoCodec.decodeAndCompress(context, uri) }
                 if (r != null) vm.onPhoto(r.first, r.second)
                 else vm.notify("图片读取失败，换一张试试")
             }
@@ -288,17 +289,10 @@ fun DormScreen(
             },
         ) { padding ->
             if (state.checking) {
-                Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "正在校验登录状态…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+                LoadingStateBox(
+                    message = "正在校验登录状态…",
+                    modifier = Modifier.padding(padding),
+                )
             } else {
                 Column(
                     Modifier
@@ -380,7 +374,7 @@ fun DormScreen(
 /** 任务卡片：任务名 + 发布人 + 时段 + 状态（签到入口在打卡卡片上） */
 @Composable
 private fun TaskCard(task: FdmTask) {
-    Card(Modifier.fillMaxWidth()) {
+    AppSurfaceCard {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -478,7 +472,7 @@ private fun SignCard(
         }
     }
 
-    Card(Modifier.fillMaxWidth()) {
+    AppSurfaceCard {
         Column(Modifier.padding(12.dp)) {
             // 标题行：任务名（无任务骨架=「查寝签到」）+ 状态
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -852,20 +846,9 @@ private fun SignCard(
 
 /** 照片库缩略图：圆角小图 + 右上角删除角标（缩略图 IO 线程解码） */
 @Composable
-private fun LibraryThumb(file: java.io.File, onRemove: () -> Unit) {
+private fun LibraryThumb(file: File, onRemove: () -> Unit) {
     val bmp by produceState<Bitmap?>(null, file) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(file.absolutePath, bounds)
-                var sample = 1
-                while (max(bounds.outWidth / sample, bounds.outHeight / sample) > 192) sample *= 2
-                BitmapFactory.decodeFile(
-                    file.absolutePath,
-                    BitmapFactory.Options().apply { inSampleSize = sample },
-                )
-            }.getOrNull()
-        }
+        value = withContext(Dispatchers.IO) { PhotoCodec.decodeThumbnail(file) }
     }
     Box(Modifier.size(52.dp)) {
         bmp?.let {
@@ -957,17 +940,21 @@ private fun LockedMask(text: String) {
  */
 @Composable
 private fun SignPhotoImage(url: String, onRefreshUrl: () -> Unit) {
+    val context = LocalContext.current
+    val httpClient = remember(context) {
+        (context.applicationContext as KcbApplication).container.imageClient
+    }
     var bmp by remember(url) { mutableStateOf<Bitmap?>(null) }
     var failed by remember(url) { mutableStateOf(false) }
     // 跨 URL 变化累计自动重试次数（同一 composable 实例内），防「换新 URL 仍失败→再换」死循环
-    var autoRetries by remember { mutableStateOf(0) }
+    var autoRetries by remember { mutableIntStateOf(0) }
     // 手动重试触发器（URL 不变也能强制重新下载）
-    var retryNonce by remember { mutableStateOf(0) }
+    var retryNonce by remember { mutableIntStateOf(0) }
     LaunchedEffect(url, retryNonce) {
         failed = false
         val r = withContext(Dispatchers.IO) {
             runCatching {
-                OkHttpClient().newDebugTlsCall(Request.Builder().url(url).build()).execute().use { resp ->
+                httpClient.newDebugTlsCall(Request.Builder().url(url).build()).execute().use { resp ->
                     if (!resp.isSuccessful) null
                     else resp.body?.byteStream()?.use { BitmapFactory.decodeStream(it) }
                 }
@@ -1024,7 +1011,7 @@ private fun SignPhotoImage(url: String, onRefreshUrl: () -> Unit) {
  * 每天聚合状态：今日未签到=蓝圈；已过时间未签到=红✗；请假=黄「假」；已签到=绿✓；免签/无任务=灰。
  */
 @Composable
-private fun MonthCalendar(days: List<FdmDayTasks>, stats: li.lyc.lzuapp.data.repo.FdmStats?, todayTasks: List<FdmTask>) {
+private fun MonthCalendar(days: List<FdmDayTasks>, stats: FdmStats?, todayTasks: List<FdmTask>) {
     // 每天的任务聚合（dayInMonth 形如 "2026-08-28"，容错非零填充）
     val byDay = remember(days) {
         days.mapNotNull { d ->
@@ -1032,15 +1019,15 @@ private fun MonthCalendar(days: List<FdmDayTasks>, stats: li.lyc.lzuapp.data.rep
             m?.let { it.groupValues[3].toInt() to d.tasks }
         }.toMap()
     }
-    val now = java.util.Calendar.getInstance()
-    val year = now.get(java.util.Calendar.YEAR)
-    val month = now.get(java.util.Calendar.MONTH) // 0-based
-    val today = now.get(java.util.Calendar.DAY_OF_MONTH)
-    val daysInMonth = now.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)
+    val now = Calendar.getInstance()
+    val year = now.get(Calendar.YEAR)
+    val month = now.get(Calendar.MONTH) // 0-based
+    val today = now.get(Calendar.DAY_OF_MONTH)
+    val daysInMonth = now.getActualMaximum(Calendar.DAY_OF_MONTH)
     // 本月 1 号是周几（周一=1 ... 周日=7）
-    val firstDow = (java.util.Calendar.getInstance().apply {
-        set(year, month,  1)
-    }.get(java.util.Calendar.DAY_OF_WEEK) + 5) % 7 + 1
+    val firstDow = (Calendar.getInstance().apply {
+        set(year, month, 1)
+    }.get(Calendar.DAY_OF_WEEK) + 5) % 7 + 1
     val cells = (2 - firstDow)..daysInMonth // 1 号之前的占位用 <=0 表示
 
     val green = SignedGreen
@@ -1049,7 +1036,7 @@ private fun MonthCalendar(days: List<FdmDayTasks>, stats: li.lyc.lzuapp.data.rep
     val yellow = Color(0xFFF9A825)
     val gray = MaterialTheme.colorScheme.onSurfaceVariant
 
-    Card(Modifier.fillMaxWidth()) {
+    AppSurfaceCard {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             // 星期表头
             Row(Modifier.fillMaxWidth()) {
@@ -1058,7 +1045,7 @@ private fun MonthCalendar(days: List<FdmDayTasks>, stats: li.lyc.lzuapp.data.rep
                         d,
                         style = MaterialTheme.typography.labelSmall,
                         color = gray,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        textAlign = TextAlign.Center,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -1188,19 +1175,12 @@ private fun StatusChip(task: FdmTask) {
             }
         FdmCategory.LEAVE -> Triple("已请假", neutral.first, neutral.second)
     }
-    Text(
-        label,
-        color = fg,
-        style = MaterialTheme.typography.labelSmall,
-        modifier = Modifier
-            .background(bg, RoundedCornerShape(6.dp))
-            .padding(horizontal = 8.dp, vertical = 2.dp),
-    )
+    StatusBadge(text = label, containerColor = bg, contentColor = fg)
 }
 
-/** DormLoc 日志：logcat + fdm_debug.log 双写（该机 logcat 缓冲旋转极快，落盘才查得到）；仅 debug 包启用 */
+/** DormLoc 日志：logcat + fdm_debug.log 双写；仅 debug 包启用 */
 private fun locLog(context: Context, msg: String) {
-    if (!li.lyc.lzuapp.BuildConfig.DEBUG) return
+    if (!BuildConfig.DEBUG) return
     Log.d("DormLoc", msg)
     runCatching {
         (context.applicationContext as KcbApplication).container.fdmApi.logRepo("LOC $msg")
@@ -1287,19 +1267,20 @@ private suspend fun amapLocate(context: Context): Location? = withTimeoutOrNull(
         context.applicationInfo.metaData?.getString("com.amap.api.v2.apikey").orEmpty()
     }
     suspendCancellableCoroutine { cont ->
-        var client: com.amap.api.location.AMapLocationClient? = null
+        var client: AMapLocationClient? = null
         fun cleanup() {
             runCatching { client?.stopLocation() }
             runCatching { client?.onDestroy() }
         }
         try {
-            com.amap.api.location.AMapLocationClient.setApiKey(apiKey)
-            val c = com.amap.api.location.AMapLocationClient(context.applicationContext)
+            KcbApplication.ensureAmapPrivacyAgreed(context)
+            AMapLocationClient.setApiKey(apiKey)
+            val c = AMapLocationClient(context.applicationContext)
             client = c
-            c.setLocationOption(com.amap.api.location.AMapLocationClientOption().apply {
+            c.setLocationOption(AMapLocationClientOption().apply {
                 // 官方「签到」场景（专为打卡类设计），参数由 SDK 按场景定制
-                locationPurpose = com.amap.api.location.AMapLocationClientOption.AMapLocationPurpose.SignIn
-                locationMode = com.amap.api.location.AMapLocationClientOption.AMapLocationMode.Hight_Accuracy
+                locationPurpose = AMapLocationClientOption.AMapLocationPurpose.SignIn
+                locationMode = AMapLocationClientOption.AMapLocationMode.Hight_Accuracy
                 isOnceLocation = true        // 单次定位（拿一次就停）
                 isOnceLocationLatest = true  // 取最近 3s 内精度最高的一次
                 isNeedAddress = false
@@ -1333,105 +1314,4 @@ private suspend fun amapLocate(context: Context): Location? = withTimeoutOrNull(
             if (cont.isActive) cont.resume(null)
         }
     }
-}
-
-/** 照片压缩入口（相机文件）：EXIF 旋正 + 长边 ≤1280，JPEG 85；返回 (字节, 缩略图) */
-private fun compressPhoto(file: File): Pair<ByteArray, Bitmap>? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.absolutePath, bounds)
-    val bmp = BitmapFactory.decodeFile(
-        file.absolutePath,
-        BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds) },
-    ) ?: return null
-    val rotation = runCatching {
-        ExifInterface(file.absolutePath).getAttributeInt(
-            ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL,
-        )
-    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-    return scaleAndCompress(bmp, rotation)
-}
-
-/**
- * 照片压缩入口（相册 Uri）：
- * API 28+ 用 ImageDecoder（自动处理 HEIC/EXIF 旋正；必须 SOFTWARE allocator 否则无法压缩）；
- * 更低版本走 openFileDescriptor + decodeFileDescriptor（部分 ROM 对 decodeStream 兼容性差）。
- */
-private fun compressPhoto(context: Context, uri: Uri): Pair<ByteArray, Bitmap>? {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        val bmp = runCatching {
-            ImageDecoder.decodeBitmap(
-                ImageDecoder.createSource(context.contentResolver, uri),
-            ) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val w = info.size.width
-                val h = info.size.height
-                if (w > 0 && h > 0 && max(w, h) > 1280) {
-                    val scale = 1280f / max(w, h)
-                    decoder.setTargetSize((w * scale).roundToInt(), (h * scale).roundToInt())
-                }
-            }
-        }.getOrNull() ?: return null
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
-        return out.toByteArray() to bmp
-    }
-    val resolver = context.contentResolver
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    resolver.openFileDescriptor(uri, "r")?.use { pfd ->
-        BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, bounds)
-    } ?: return null
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    val rotation = resolver.openFileDescriptor(uri, "r")?.use { pfd ->
-        runCatching {
-            ExifInterface(pfd.fileDescriptor).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL,
-            )
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-    } ?: ExifInterface.ORIENTATION_NORMAL
-    val bmp = resolver.openFileDescriptor(uri, "r")?.use { pfd ->
-        BitmapFactory.decodeFileDescriptor(
-            pfd.fileDescriptor, null,
-            BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds) },
-        )
-    } ?: return null
-    return scaleAndCompress(bmp, rotation)
-}
-
-/** 按长边 ≤1280 计算 inSampleSize（2 的幂） */
-private fun sampleSize(bounds: BitmapFactory.Options): Int {
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return 0
-    var sample = 1
-    while (max(bounds.outWidth, bounds.outHeight) / sample > 1280) sample *= 2
-    return sample
-}
-
-/** inSampleSize 取 2 的幂，可能仍略超 1280，再精确缩放一次后压 JPEG 85；按 EXIF 方向旋正 */
-private fun scaleAndCompress(bmp: Bitmap, orientation: Int = ExifInterface.ORIENTATION_NORMAL): Pair<ByteArray, Bitmap> {
-    val rotated = when (orientation) {
-        ExifInterface.ORIENTATION_ROTATE_90,
-        ExifInterface.ORIENTATION_ROTATE_180,
-        ExifInterface.ORIENTATION_ROTATE_270,
-        -> {
-            val deg = when (orientation) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                else -> 270f
-            }
-            val m = android.graphics.Matrix().apply { postRotate(deg) }
-            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-        }
-        else -> bmp
-    }
-    val scaled = if (max(rotated.width, rotated.height) > 1280) {
-        val scale = 1280f / max(rotated.width, rotated.height)
-        Bitmap.createScaledBitmap(
-            rotated,
-            (rotated.width * scale).roundToInt(),
-            (rotated.height * scale).roundToInt(),
-            true,
-        )
-    } else rotated
-    val out = ByteArrayOutputStream()
-    scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
-    return out.toByteArray() to scaled
 }

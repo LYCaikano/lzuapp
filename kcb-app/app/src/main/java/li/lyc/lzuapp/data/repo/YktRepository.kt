@@ -1,11 +1,14 @@
 package li.lyc.lzuapp.data.repo
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import li.lyc.lzuapp.data.AuthStore
 import li.lyc.lzuapp.data.api.LzuApi
 import li.lyc.lzuapp.data.api.YktApi
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import java.io.IOException
+import java.net.URLEncoder
 
 /** 校园卡钱包（余额查询结果的一行） */
 data class YktWallet(
@@ -84,7 +87,7 @@ class YktRepository(
         if (relogin !is LoginResult.Success) {
             return@withLock Result.failure(
                 if (relogin is LoginResult.Failed && relogin.reason == SyncFailReason.NETWORK)
-                    java.io.IOException("无网络")
+                    IOException("无网络")
                 else Exception("登录状态失效")
             )
         }
@@ -96,14 +99,14 @@ class YktRepository(
         val cur = authStore.current()
         if (!cur.isLoggedIn) return Result.failure(Exception("未登录"))
         val st = lzuApi.getSt(cur.loginToken, cur.gatewayToken).getOrElse {
-            return Result.failure(if (it is java.io.IOException) it else Exception("登录状态失效"))
+            return Result.failure(if (it is IOException) it else Exception("登录状态失效"))
         }
         val resp = try {
             yktApi.call("/ExchangeEtToken", mapOf("St" to st), etToken = null)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return Result.failure(if (e is java.io.IOException) e else Exception("换取校园卡令牌失败"))
+            return Result.failure(if (e is IOException) e else Exception("换取校园卡令牌失败"))
         }
         val token = resp.field("token").orEmpty()
         val accNum = resp.field("accNum").orEmpty()
@@ -142,42 +145,30 @@ class YktRepository(
         retryOnNetwork: Boolean = true,
         block: suspend (token: String) -> T,
     ): YktResult<T> {
-        var authRetried = false
-        var networkAttempts = 0
-        val maxNetworkAttempts = if (retryOnNetwork) 3 else 1
-        while (true) {
-            var usedToken: String? = null
-            try {
-                val token = ensureEtToken().getOrThrow()
-                usedToken = token
-                return YktResult.Ok(block(token))
-            } catch (e: CancellationException) {
-                // 协程取消（ViewModel 销毁等）必须向上传播，不能转成错误结果继续重试
-                throw e
-            } catch (e: YktApi.YktException) {
-                if (e.isAuth && !authRetried) {
-                    authRetried = true
-                    etMutex.withLock {
-                        // 只清自己这次用的 token：若在途旧请求返回时别协程已换新 token，
-                        // 锁外无差别清会把新 token 顶掉，连环重换
-                        if (usedToken == null || authStore.current().etToken == usedToken) {
-                            authStore.clearEtToken()
-                        }
+        var usedToken: String? = null
+        return executeWithRetry(
+            retryOnNetwork = retryOnNetwork,
+            isAuthError = { it is YktApi.YktException && it.isAuth },
+            onAuthError = {
+                etMutex.withLock {
+                    // 只清自己这次用的 token：若在途旧请求返回时别协程已换新 token，
+                    // 锁外无差别清会把新 token 顶掉，连环重换
+                    if (usedToken == null || authStore.current().etToken == usedToken) {
+                        authStore.clearEtToken()
                     }
-                    continue
                 }
-                return YktResult.Err(e.message ?: "操作失败")
-            } catch (e: java.io.IOException) {
-                networkAttempts++
-                if (networkAttempts < maxNetworkAttempts) {
-                    kotlinx.coroutines.delay(500)
-                    continue
-                }
-                return YktResult.Err("无网络", SyncFailReason.NETWORK)
-            } catch (e: Exception) {
-                return YktResult.Err(e.message ?: "操作失败")
-            }
-        }
+            },
+        ) {
+            val token = ensureEtToken().getOrThrow()
+            usedToken = token
+            block(token)
+        }.fold(
+            onSuccess = { YktResult.Ok(it) },
+            onFailure = { e ->
+                if (e is IOException) YktResult.Err("无网络", SyncFailReason.NETWORK)
+                else YktResult.Err(e.message ?: "操作失败")
+            },
+        )
     }
 
     private suspend fun accNum(): String = authStore.current().yktAccNum
@@ -291,10 +282,10 @@ class YktRepository(
             val e = r.exceptionOrNull()
             // 协程取消（页面销毁等）必须向上传播，不能转成错误结果继续重试
             if (e is CancellationException) throw e
-            if (e is java.io.IOException) {
+            if (e is IOException) {
                 networkAttempts++
                 if (networkAttempts < ELE_NETWORK_ATTEMPTS) {
-                    kotlinx.coroutines.delay(500)
+                    delay(500)
                     continue
                 }
                 return YktResult.Err("无网络", SyncFailReason.NETWORK)
@@ -316,7 +307,7 @@ class YktRepository(
                 if (networkAttempts < ELE_NETWORK_ATTEMPTS) {
                     // 网络错误不算消耗重登机会：下轮重新走重登
                     reloginTried = false
-                    kotlinx.coroutines.delay(500)
+                    delay(500)
                     continue
                 }
                 return YktResult.Err("无网络", SyncFailReason.NETWORK)
@@ -333,7 +324,7 @@ class YktRepository(
         if (st.isEmpty()) return Result.failure(Exception("登录状态失效"))
         // PersonID = 学号（xykh）；个别账号 userInfo 缺 xykh 时回退登录用户名（即学号）
         val personId = s.xykh.ifEmpty { s.username }
-        val enc = { v: String -> java.net.URLEncoder.encode(v, "UTF-8") }
+        val enc = { v: String -> URLEncoder.encode(v, "UTF-8") }
         return Result.success(ELE_H5_URL + "&PersonID=" + enc(personId) + "&st=" + enc(st) + "&ticket=" + enc(st))
     }
 

@@ -1,8 +1,7 @@
 package li.lyc.lzuapp.ui.mail
 
-import li.lyc.lzuapp.net.DebugWebViewClient
-
-import android.annotation.SuppressLint
+import android.content.Intent
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -10,12 +9,14 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Report
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -66,7 +68,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -81,6 +82,14 @@ import li.lyc.lzuapp.data.api.model.MailFolder
 import li.lyc.lzuapp.data.api.model.MailFolderStats
 import li.lyc.lzuapp.data.api.model.MailMessage
 import li.lyc.lzuapp.data.repo.MailRepository
+import li.lyc.lzuapp.net.DebugWebViewClient
+import li.lyc.lzuapp.ui.common.EmptyStateBox
+import li.lyc.lzuapp.ui.common.ErrorStateBox
+import li.lyc.lzuapp.ui.common.LoadingStateBox
+import li.lyc.lzuapp.util.ActionCooldown
+import li.lyc.lzuapp.util.viewModelFactory
+import java.util.Calendar
+import java.util.Locale
 
 private const val PAGE_SIZE = 20
 
@@ -133,25 +142,13 @@ data class MailUiState(
     val toast: String? = null,
 )
 
-class MailViewModelFactory(private val repo: MailRepository) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return MailViewModel(repo) as T
-    }
-}
-
 class MailViewModel(private val repo: MailRepository) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MailUiState())
     val uiState: StateFlow<MailUiState> = _uiState.asStateFlow()
 
-    private var lastActionAt = 0L
-    private fun cooldown(): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - lastActionAt < 500) return false
-        lastActionAt = now
-        return true
-    }
+    private val actionCooldown = ActionCooldown()
+    private fun cooldown(): Boolean = actionCooldown.tryAcquire()
 
     init {
         loadFolders()
@@ -336,10 +333,11 @@ private fun displaySender(raw: String): String {
 private fun formatMailDate(raw: String): String {
     if (raw.length < 10) return raw
     return try {
-        val cal = java.util.Calendar.getInstance()
+        val cal = Calendar.getInstance()
         val today = "%04d-%02d-%02d".format(
-            cal.get(java.util.Calendar.YEAR), cal.get(java.util.Calendar.MONTH) + 1,
-            cal.get(java.util.Calendar.DAY_OF_MONTH),
+            Locale.US,
+            cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH),
         )
         val year = today.substring(0, 4)
         when {
@@ -353,8 +351,8 @@ private fun formatMailDate(raw: String): String {
 }
 
 private fun formatSize(size: Long): String = when {
-    size >= 1024 * 1024 -> "%.1fMB".format(java.util.Locale.US, size / 1048576.0)
-    size >= 1024 -> "%.0fKB".format(java.util.Locale.US, size / 1024.0)
+    size >= 1024 * 1024 -> "%.1fMB".format(Locale.US, size / 1048576.0)
+    size >= 1024 -> "%.0fKB".format(Locale.US, size / 1024.0)
     else -> "${size}B"
 }
 
@@ -369,7 +367,7 @@ fun MailScreen(
     repository: MailRepository,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    vm: MailViewModel = viewModel(factory = MailViewModelFactory(repository)),
+    vm: MailViewModel = viewModel(factory = remember(repository) { viewModelFactory { MailViewModel(repository) } }),
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     val inList = state.currentFid != null
@@ -479,27 +477,15 @@ fun MailScreen(
 @Composable
 private fun FolderHomeView(state: MailUiState, vm: MailViewModel) {
     when {
-        state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
-        }
-        state.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    state.error,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Spacer(Modifier.height(12.dp))
-                TextButton(onClick = vm::loadFolders) { Text("重试") }
-            }
-        }
+        state.loading -> LoadingStateBox()
+        state.error != null -> ErrorStateBox(state.error, onRetry = vm::loadFolders)
         else -> {
             val ordered = state.folders.sortedBy {
                 FOLDER_ORDER.indexOf(it.id).let { i -> if (i < 0) Int.MAX_VALUE else i }
             }
             LazyColumn(
                 Modifier.fillMaxSize(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+                contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(ordered, key = { it.id }) { f ->
@@ -559,32 +545,12 @@ private fun FolderCard(f: MailFolder, stats: MailFolderStats?, onClick: () -> Un
 @Composable
 private fun MailListView(state: MailUiState, vm: MailViewModel) {
     when {
-        state.listLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
-        }
-        state.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    state.error,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Spacer(Modifier.height(12.dp))
-                TextButton(onClick = vm::refresh) { Text("重试") }
-            }
-        }
-        state.messages.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                "暂无邮件",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        state.listLoading -> LoadingStateBox()
+        state.error != null -> ErrorStateBox(state.error, onRetry = vm::refresh)
+        state.messages.isEmpty() -> EmptyStateBox("暂无邮件")
         else -> LazyColumn(
             Modifier.fillMaxSize(),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                start = 16.dp, end = 16.dp, bottom = 16.dp,
-            ),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(state.messages, key = { it.id }) { m ->
@@ -652,24 +618,15 @@ private fun MailCard(m: MailMessage, onClick: () -> Unit) {
 }
 
 /** 邮件详情：头部信息 + 附件 + 正文（html WebView / 纯文本） */
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun MailDetailView(state: MailUiState, vm: MailViewModel) {
     when {
-        state.detailLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
-        }
-        state.detailError != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    state.detailError,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Spacer(Modifier.height(12.dp))
-                TextButton(onClick = vm::closeDetail) { Text("返回列表") }
-            }
-        }
+        state.detailLoading -> LoadingStateBox()
+        state.detailError != null -> ErrorStateBox(
+            message = state.detailError,
+            onRetry = vm::closeDetail,
+            actionLabel = "返回列表",
+        )
         state.detail != null -> {
             val d = state.detail
             Column(Modifier.fillMaxSize()) {
@@ -717,8 +674,31 @@ private fun MailDetailView(state: MailUiState, vm: MailViewModel) {
                     AndroidView(
                         factory = { ctx ->
                             WebView(ctx).apply {
-                                webViewClient = DebugWebViewClient()
-                                settings.javaScriptEnabled = false
+                                webViewClient = object : DebugWebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView,
+                                        request: WebResourceRequest,
+                                    ): Boolean {
+                                        val uri = request.url
+                                        val scheme = uri.scheme?.lowercase()
+                                        // 邮件正文中的外链交由外部浏览器/邮件客户端打开，拦截 file/content/javascript 等本地或脚本协议
+                                        if (scheme == "http" || scheme == "https" || scheme == "mailto") {
+                                            runCatching {
+                                                ctx.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE),
+                                                )
+                                            }
+                                        }
+                                        return true
+                                    }
+                                }
+                                settings.apply {
+                                    javaScriptEnabled = false
+                                    allowFileAccess = false
+                                    allowContentAccess = false
+                                    allowFileAccessFromFileURLs = false
+                                    allowUniversalAccessFromFileURLs = false
+                                }
                                 loadDataWithBaseURL(
                                     "https://mail.lzu.edu.cn/coremail/",
                                     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
@@ -774,6 +754,7 @@ private fun ComposeView(state: MailUiState, vm: MailViewModel) {
     Column(
         Modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
     ) {
@@ -801,7 +782,7 @@ private fun ComposeView(state: MailUiState, vm: MailViewModel) {
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(16.dp))
-        androidx.compose.material3.Button(
+        Button(
             onClick = { vm.send(to, subject, content) },
             enabled = !state.sending,
             modifier = Modifier.fillMaxWidth(),

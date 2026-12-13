@@ -2,8 +2,8 @@ package li.lyc.lzuapp.ui.grade
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,7 +20,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -29,10 +27,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -40,10 +38,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +49,13 @@ import kotlinx.coroutines.launch
 import li.lyc.lzuapp.data.api.model.GradeRecord
 import li.lyc.lzuapp.data.api.model.StuXqItem
 import li.lyc.lzuapp.data.repo.GradeRepository
+import li.lyc.lzuapp.ui.common.AppSurfaceCard
+import li.lyc.lzuapp.ui.common.EmptyStateBox
+import li.lyc.lzuapp.ui.common.ErrorStateBox
+import li.lyc.lzuapp.ui.common.LoadingStateBox
+import li.lyc.lzuapp.util.ActionCooldown
+import li.lyc.lzuapp.util.viewModelFactory
+import java.util.Locale
 
 data class GradeUiState(
     val loading: Boolean = true,
@@ -71,7 +76,7 @@ data class GradeUiState(
             sum += w * j
         }
         if (sumW <= 0.0) return null
-        return "%.2f".format(java.util.Locale.US, sum / sumW)
+        return "%.2f".format(Locale.US, sum / sumW)
     }
 
     /** 加权平均分：Σ(学分×学分积成绩)/Σ学分（等级课按 xfjcj 换算分参与） */
@@ -85,21 +90,14 @@ data class GradeUiState(
             sum += w * sc
         }
         if (sumW <= 0.0) return null
-        return "%.1f".format(java.util.Locale.US, sum / sumW)
+        return "%.1f".format(Locale.US, sum / sumW)
     }
 
     val totalCredit: String get() {
         var sum = 0.0
         for (r in records) sum += r.kcxf?.toDoubleOrNull() ?: 0.0
         return if (sum == sum.toLong().toDouble()) sum.toLong().toString()
-        else "%.1f".format(java.util.Locale.US, sum)
-    }
-}
-
-class GradeViewModelFactory(private val repo: GradeRepository) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return GradeViewModel(repo) as T
+        else "%.1f".format(Locale.US, sum)
     }
 }
 
@@ -108,14 +106,16 @@ class GradeViewModel(private val repo: GradeRepository) : ViewModel() {
     private val _uiState = MutableStateFlow(GradeUiState())
     val uiState: StateFlow<GradeUiState> = _uiState.asStateFlow()
 
-    private var lastActionAt = 0L
+    private val cooldown = ActionCooldown()
+    private var loadJob: Job? = null
 
     init {
         load()
     }
 
     fun load() {
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             _uiState.value = _uiState.value.copy(loading = true, error = null)
             // 学期列表失败不阻塞成绩加载
             when (val r = repo.semesters()) {
@@ -137,16 +137,13 @@ class GradeViewModel(private val repo: GradeRepository) : ViewModel() {
     }
 
     fun selectSemester(index: Int?) {
-        if (System.currentTimeMillis() - lastActionAt < 500) return
-        lastActionAt = System.currentTimeMillis()
         if (_uiState.value.selected == index) return
         _uiState.value = _uiState.value.copy(selected = index)
         load()
     }
 
     fun refresh() {
-        if (System.currentTimeMillis() - lastActionAt < 500) return
-        lastActionAt = System.currentTimeMillis()
+        if (!cooldown.tryAcquire()) return
         load()
     }
 }
@@ -158,7 +155,7 @@ fun GradeScreen(
     repository: GradeRepository,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    vm: GradeViewModel = viewModel(factory = GradeViewModelFactory(repository)),
+    vm: GradeViewModel = viewModel(factory = remember(repository) { viewModelFactory { GradeViewModel(repository) } }),
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
 
@@ -206,32 +203,12 @@ fun GradeScreen(
             }
 
             when {
-                state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
-                }
-                state.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            state.error!!,
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        TextButton(onClick = vm::load) { Text("重试") }
-                    }
-                }
-                state.records.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        "暂无成绩记录",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                state.loading -> LoadingStateBox()
+                state.error != null -> ErrorStateBox(state.error!!, onRetry = vm::load)
+                state.records.isEmpty() -> EmptyStateBox("暂无成绩记录")
                 else -> LazyColumn(
                     Modifier.fillMaxSize(),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                        start = 16.dp, end = 16.dp, bottom = 16.dp,
-                    ),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     item {
@@ -275,17 +252,14 @@ private fun SummaryItem(label: String, value: String) {
         Text(
             label,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
         )
     }
 }
 
 @Composable
 private fun GradeCard(r: GradeRecord) {
-    Card(
-        Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-    ) {
+    AppSurfaceCard {
         Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(

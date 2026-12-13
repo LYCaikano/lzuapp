@@ -56,12 +56,15 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -69,7 +72,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.text.font.FontFamily
@@ -77,12 +82,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.graphics.toColorInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import li.lyc.lzuapp.data.db.CourseEntity
 import li.lyc.lzuapp.data.db.SemesterEntity
+import li.lyc.lzuapp.theme.LocalIsDarkTheme
+import li.lyc.lzuapp.util.parseWeekSet
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
@@ -213,11 +222,11 @@ private fun computeCoursePlacements(courses: List<CourseEntity>): Map<Pair<Int, 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScheduleScreen(
-    vm: ScheduleViewModel = viewModel(),
     onAddCourse: () -> Unit,
+    modifier: Modifier = Modifier,
+    vm: ScheduleViewModel = viewModel(),
     onEditCourse: (CourseEntity) -> Unit = {},
     onDeleteCourse: (CourseEntity) -> Unit = { vm.deleteCourse(it) },
-    modifier: Modifier = Modifier,
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     val courses by vm.courses.collectAsStateWithLifecycle()
@@ -278,22 +287,27 @@ fun ScheduleScreen(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
                 )
             }
-            // 同步期间保持课表可见，不用全屏转圈遮挡（状态由外层 Snackbar/控制栏小字反馈）
-            ScheduleGrid(
-                courses = courses,
-                currentWeek = state.currentWeek,
-                totalWeeks = state.totalWeeks,
-                showNoon = state.showNoonClasses,
-                showHidden = state.showHiddenCourses,
-                semesterStart = state.semesterStart,
-                hiddenMap = hidden,
-                onWeekSelected = vm::setWeek,
-                onEditCourse = onEditCourse,
-                onDeleteCourse = onDeleteCourse,
-                onHideCourse = vm::hideCourse,
-                onUnhideCourse = vm::unhideCourse,
-                onUnhideCourseAll = vm::unhideCourseAll,
-            )
+            // 等首帧本地校历就绪后再挂载 Pager，避免先组合第 1 周再立刻跳到本周造成冷启动双倍重绘
+            if (state.semesterLoaded) {
+                // 同步期间保持课表可见，不用全屏转圈遮挡（状态由外层 Snackbar/控制栏小字反馈）
+                ScheduleGrid(
+                    courses = courses,
+                    currentWeek = state.currentWeek,
+                    totalWeeks = state.totalWeeks,
+                    showNoon = state.showNoonClasses,
+                    showHidden = state.showHiddenCourses,
+                    semesterStart = state.semesterStart,
+                    hiddenMap = hidden,
+                    onWeekSelected = vm::setWeek,
+                    onEditCourse = onEditCourse,
+                    onDeleteCourse = onDeleteCourse,
+                    onHideCourse = vm::hideCourse,
+                    onUnhideCourse = vm::unhideCourse,
+                    onUnhideCourseAll = vm::unhideCourseAll,
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
         }
     }
 }
@@ -320,7 +334,7 @@ private fun ControlBar(
     ) {
         Text("午间课", style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.width(2.dp))
-        androidx.compose.material3.Switch(
+        Switch(
             checked = showNoon,
             onCheckedChange = onToggleNoon,
             modifier = Modifier.scale(0.7f),
@@ -328,7 +342,7 @@ private fun ControlBar(
         // 显示已隐藏课程（半透明块）；关闭 = 彻底不渲染
         Text("显示隐藏", style = MaterialTheme.typography.labelMedium)
         Spacer(Modifier.width(2.dp))
-        androidx.compose.material3.Switch(
+        Switch(
             checked = showHidden,
             onCheckedChange = onToggleHidden,
             modifier = Modifier.scale(0.7f),
@@ -368,7 +382,7 @@ private fun ControlBar(
 }
 
 private val SECTION_LABEL_WIDTH = 32.dp
-private val SECTION_ROW_HEIGHT = 72.dp
+private val SECTION_ROW_HEIGHT = 60.dp
 private val GRID_H_PADDING = 4.dp
 
 /** 行距 = 行高 + 上下 1dp padding */
@@ -578,10 +592,13 @@ private fun GridPage(
     // 不依赖组合内 key 匹配——隐藏课让位/恢复导致结构变化时动画连续性必然保持
     val cellAnims = remember { mutableMapOf<String, CellAnim>() }
     // 今日列高亮：浅色用 primaryContainer 淡色块；深色下 container 太闷，改用 primary 低透明度
-    val bg = MaterialTheme.colorScheme.background
-    val darkScheme = (bg.red * 0.299f + bg.green * 0.587f + bg.blue * 0.114f) < 0.5f
+    val darkScheme = LocalIsDarkTheme.current
     val todayBg = if (darkScheme) MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
     else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f)
+    // 隔行斑马纹：浅色下明显一些，深色下减弱避免反差过大
+    val zebraBg = MaterialTheme.colorScheme.surfaceVariant.copy(
+        alpha = if (darkScheme) 0.28f else 0.55f,
+    )
     // 午间课（5、6 节）仅以区块上下虚线区分，底色与普通行一致（随斑马纹）
     val noonDash = MaterialTheme.colorScheme.outlineVariant
     // 午间课开关：两行高度 0↔1 展开/收起（无回弹 spring，Material 动效规范），下方行随之下移/上移让位
@@ -595,37 +612,40 @@ private fun GridPage(
         val dayW = (maxW - SECTION_LABEL_WIDTH - GRID_H_PADDING * 2) / 7
         val contentH = ROW_PITCH * (SLOT_COUNT - NOON_SLOTS.size + NOON_SLOTS.size * noonF)
 
-        // 背景行层
+        // 背景行层：每行用单个 Canvas 绘制 7 列斑马纹与今日高亮，减少每页 70+ 个空 Box 组合节点
         Column(Modifier.fillMaxSize().verticalScroll(scrollState)) {
-            // 单个背景行（节次标签 + 7 天格），结构对所有行一致
             @Composable
             fun BgRow(slot: Int) {
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = GRID_H_PADDING, vertical = 1.dp)
+                        .padding(horizontal = GRID_H_PADDING, vertical = 1.dp),
                 ) {
                     SlotLabel(slot)
-                    for (day in 1..7) {
-                        Box(
-                            Modifier
-                                .width(dayW)
-                                .height(SECTION_ROW_HEIGHT)
-                                .background(
-                                    when {
-                                        // 今日列整列高亮
+                    Spacer(
+                        Modifier
+                            .weight(1f)
+                            .height(SECTION_ROW_HEIGHT)
+                            .drawBehind {
+                                val colW = size.width / 7f
+                                val corner = CornerRadius(4.dp.toPx())
+                                val cellSize = Size(colW, size.height)
+                                val isZebra = slot % 2 == 0
+                                for (day in 1..7) {
+                                    val color = when {
                                         day == todayCol -> todayBg
-                                        // 隔行斑马纹：浅色下明显一些，深色下减弱避免反差过大
-                                        slot % 2 == 0 ->
-                                            MaterialTheme.colorScheme.surfaceVariant.copy(
-                                                alpha = if (darkScheme) 0.28f else 0.55f
-                                            )
-                                        else -> Color.Transparent
-                                    },
-                                    RoundedCornerShape(4.dp),
-                                )
-                        )
-                    }
+                                        isZebra -> zebraBg
+                                        else -> continue
+                                    }
+                                    drawRoundRect(
+                                        color = color,
+                                        topLeft = Offset((day - 1) * colW, 0f),
+                                        size = cellSize,
+                                        cornerRadius = corner,
+                                    )
+                                }
+                            },
+                    )
                 }
             }
             (1..SLOT_COUNT).forEach { slot ->
@@ -682,15 +702,27 @@ private fun GridPage(
                         // 动画值本身活在 cellAnims（组合外），布局让位/恢复时从当前值平滑过渡
                         val targetX = SECTION_LABEL_WIDTH + GRID_H_PADDING + dayW * (day - 1) + cellW * p.col
                         val anim = cellAnims.getOrPut(p.course.kch) { CellAnim(targetX, cellW) }
-                        androidx.compose.runtime.key(p.course.kch) {
+                        key(p.course.kch) {
                             LaunchedEffect(targetX) { anim.x.animateTo(targetX, CELL_LAYOUT_SPRING) }
                             LaunchedEffect(cellW) { anim.w.animateTo(cellW, CELL_LAYOUT_SPRING) }
                             CourseCell(
-                                p.course,
+                                course = p.course,
                                 accent = run {
                                     val c = parseColor(p.course.color)
                                     if (c != null) c else WEEK_PALETTE[(colorIdx[p.course.kch] ?: 0) % WEEK_PALETTE.size]
                                 },
+                                modifier = Modifier
+                                    .offset {
+                                        IntOffset(
+                                            anim.x.value.roundToPx(),
+                                            (rowOffsetY(top, noonF) + 1.dp).roundToPx(),
+                                        )
+                                    }
+                                    .width(anim.w.value)
+                                    .height(rowSpanH(visible.first(), visible.last(), noonF) - 2.dp)
+                                    .clipToBounds()
+                                    // 午间课槽位上的课程卡片随区块展开度渐显/收起
+                                    .then(if (top in NOON_SLOTS) Modifier.alpha(noonF) else Modifier),
                                 tag = when {
                                     hiddenNow -> "[已隐藏]"
                                     p.course.isCustom -> "[我]"
@@ -699,13 +731,6 @@ private fun GridPage(
                                 cellAlpha = if (hiddenNow) 0.4f * hiddenF else 1f,
                                 onClick = { menuCourse = p.course },
                                 onLongPress = { menuCourse = p.course },
-                                modifier = Modifier
-                                    .offset(x = anim.x.value, y = rowOffsetY(top, noonF) + 1.dp)
-                                    .width(anim.w.value)
-                                    .height(rowSpanH(visible.first(), visible.last(), noonF) - 2.dp)
-                                    .clipToBounds()
-                                    // 午间课槽位上的课程卡片随区块展开度渐显/收起
-                                    .then(if (top in NOON_SLOTS) Modifier.alpha(noonF) else Modifier),
                             )
                         }
                 }
@@ -745,9 +770,7 @@ private fun GridPage(
                         )
                         // 周次只显示学期范围内的（官方 App 数据可能拉满到 24 周）；
                         // 全部超出范围时显示原始周次并标注，避免误导为"无周次"
-                        val allWeeks = c.week.trim(',').split(',')
-                            .mapNotNull { it.toIntOrNull() }
-                            .sorted()
+                        val allWeeks = parseWeekSet(c.week).sorted()
                         val inRangeWeeks = allWeeks.filter { it in 1..totalWeeks }
                         val weeksText = when {
                             inRangeWeeks.isNotEmpty() -> inRangeWeeks.joinToString("、")
@@ -835,7 +858,7 @@ private fun HideCourseDialog(
     onConfirm: (Set<Int>) -> Unit,
 ) {
     // 0=全部周 1=仅本周 2=指定周
-    var mode by remember { mutableStateOf(0) }
+    var mode by remember { mutableIntStateOf(0) }
     var picked by remember { mutableStateOf(setOf<Int>()) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -961,11 +984,12 @@ private fun UnhideCourseDialog(
 
 /** 左侧节次标签列：等宽字体，文字左对齐贴住屏幕左边缘 */
 @Composable
-private fun SlotLabel(slot: Int) {    Column(
+private fun SlotLabel(slot: Int) {
+    Column(
         Modifier
             .width(SECTION_LABEL_WIDTH)
             .height(SECTION_ROW_HEIGHT)
-            .padding(top = 3.dp),
+            .padding(top = 2.dp),
         horizontalAlignment = Alignment.Start,
     ) {
         Text(
@@ -1060,18 +1084,15 @@ private fun WeekSelector(
 private fun CourseCell(
     course: CourseEntity,
     accent: Color,
+    modifier: Modifier = Modifier,
     tag: String? = null,
-    /** 整块透明度：隐藏的课 0.2（随开关动画 0↔0.2），普通课 1 */
+    /** 整块透明度：隐藏的课 0.4（随开关动画 0↔0.4），普通课 1 */
     cellAlpha: Float = 1f,
     onClick: (() -> Unit)? = null,
     onLongPress: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
 ) {
     // 完整色块卡片；一律白字，深色模式下白字微灰（不与课程颜色绑定）。
-    // 按 App 实际主题背景亮度判定（用户手动覆盖主题时 isSystemInDarkTheme 会误判）
-    val themeBg = MaterialTheme.colorScheme.background
-    val darkScheme = (themeBg.red * 0.299f + themeBg.green * 0.587f + themeBg.blue * 0.114f) < 0.5f
-    val contentColor = if (darkScheme) Color(0xFFE8E8E8) else Color.White
+    val contentColor = if (LocalIsDarkTheme.current) Color(0xFFE8E8E8) else Color.White
     val pressModifier = if (onClick != null || onLongPress != null) {
         Modifier.combinedClickable(onClick = { onClick?.invoke() }, onLongClick = onLongPress)
     } else Modifier
@@ -1084,7 +1105,7 @@ private fun CourseCell(
             .then(pressModifier),
     ) {
         Box(
-            Modifier.fillMaxSize().background(accent.copy(alpha = 0.85f)).padding(horizontal = 2.dp, vertical = 4.dp),
+            Modifier.fillMaxSize().background(accent.copy(alpha = 0.85f)).padding(horizontal = 2.dp, vertical = 3.dp),
             contentAlignment = Alignment.TopStart,
         ) {
             Column {
@@ -1144,7 +1165,7 @@ fun parseColor(color: String?): Color? {
                 a.coerceIn(0f, 1f),
             )
         } else {
-            Color(android.graphics.Color.parseColor(color))
+            Color(color.toColorInt())
         }
     }.getOrNull()
 }
@@ -1156,7 +1177,7 @@ fun parseColor(color: String?): Color? {
 private val WEEK_PALETTE = listOf(
     "#E57373", "#F2B94B", "#81C784", "#64B5F6",
     "#F48FB1", "#9575CD", "#FFB74D", "#4DB6AC", "#4FC3F7",
-).map { Color(android.graphics.Color.parseColor(it)) }
+).map { Color(it.toColorInt()) }
 
 /** 课程块布局（x/宽度）动画规格：无回弹 spring，与午间课/隐藏渐隐动效一致 */
 private val CELL_LAYOUT_SPRING = spring<Dp>(
@@ -1166,6 +1187,6 @@ private val CELL_LAYOUT_SPRING = spring<Dp>(
 
 /** 课程块布局动画状态（x 偏移 + 宽度），按 kch 存活在组合外，保证结构变化时动画连续 */
 private class CellAnim(x0: Dp, w0: Dp) {
-    val x = androidx.compose.animation.core.Animatable(x0, Dp.VectorConverter)
-    val w = androidx.compose.animation.core.Animatable(w0, Dp.VectorConverter)
+    val x = Animatable(x0, Dp.VectorConverter)
+    val w = Animatable(w0, Dp.VectorConverter)
 }

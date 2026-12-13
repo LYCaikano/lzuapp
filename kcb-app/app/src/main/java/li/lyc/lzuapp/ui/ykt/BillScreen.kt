@@ -30,18 +30,17 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
-import li.lyc.lzuapp.data.repo.YktBillItem
-import li.lyc.lzuapp.data.repo.YktRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -49,6 +48,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import li.lyc.lzuapp.data.repo.YktBillItem
+import li.lyc.lzuapp.data.repo.YktRepository
+import li.lyc.lzuapp.ui.common.EmptyStateBox
+import li.lyc.lzuapp.ui.common.ErrorStateBox
+import li.lyc.lzuapp.ui.common.LoadingStateBox
+import li.lyc.lzuapp.util.ActionCooldown
+import li.lyc.lzuapp.util.viewModelFactory
 
 data class BillUiState(
     val items: List<YktBillItem> = emptyList(),
@@ -59,19 +65,12 @@ data class BillUiState(
     val error: String? = null,
 )
 
-class BillViewModelFactory(private val repo: YktRepository) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return BillViewModel(repo) as T
-    }
-}
-
 class BillViewModel(private val repo: YktRepository) : ViewModel() {
 
     private val _uiState = MutableStateFlow(BillUiState())
     val uiState: StateFlow<BillUiState> = _uiState.asStateFlow()
 
-    private var lastActionAt = 0L
+    private val actionCooldown = ActionCooldown()
     private var reloadJob: Job? = null
     private var loadMoreJob: Job? = null
 
@@ -79,12 +78,7 @@ class BillViewModel(private val repo: YktRepository) : ViewModel() {
         reload()
     }
 
-    private fun cooldown(): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - lastActionAt < 500) return false
-        lastActionAt = now
-        return true
-    }
+    private fun cooldown(): Boolean = actionCooldown.tryAcquire()
 
     fun setType(typeNum: String) {
         if (_uiState.value.typeNum == typeNum) return
@@ -161,7 +155,7 @@ fun BillScreen(
     repository: YktRepository,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    vm: BillViewModel = viewModel(factory = BillViewModelFactory(repository)),
+    vm: BillViewModel = viewModel(factory = remember(repository) { viewModelFactory { BillViewModel(repository) } }),
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
@@ -208,22 +202,9 @@ fun BillScreen(
             }
 
             when {
-                state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
-                }
-                state.items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            state.error ?: "暂无账单记录",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (state.error != null) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (state.error != null) {
-                            TextButton(onClick = vm::reload) { Text("重试") }
-                        }
-                    }
-                }
+                state.loading -> LoadingStateBox()
+                state.items.isEmpty() && state.error != null -> ErrorStateBox(state.error!!, onRetry = vm::reload)
+                state.items.isEmpty() -> EmptyStateBox("暂无账单记录")
                 else -> {
                     // 按月分组
                     val grouped = state.items.groupBy { it.month }
@@ -266,7 +247,7 @@ fun BillScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    textAlign = TextAlign.Center,
                                 )
                             }
                         }

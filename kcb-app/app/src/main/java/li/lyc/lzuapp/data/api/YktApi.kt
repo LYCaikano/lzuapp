@@ -1,23 +1,25 @@
 package li.lyc.lzuapp.data.api
 
-import li.lyc.lzuapp.net.newDebugTlsCall
-
 import android.util.Xml
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import li.lyc.lzuapp.net.newDebugTlsCall
+import li.lyc.lzuapp.util.md5Hex
+import li.lyc.lzuapp.util.strOrNull
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.xmlpull.v1.XmlPullParser
 import java.io.StringReader
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * 兰州大学校园卡（易通 easytong）API 客户端
@@ -39,38 +41,15 @@ class YktApi(private val client: OkHttpClient = defaultClient()) {
             "/getYMUserByCode", "/getYMUserByUserID",
         )
 
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        fun defaultClient(base: OkHttpClient = OkHttpClient()): OkHttpClient = base.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
             // 电费链路的 GetPendingItemNew/GetBuildingInfoByAreaNo 服务端实测要约 21s 才返回
-            .readTimeout(35, java.util.concurrent.TimeUnit.SECONDS)
-            .writeTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
             .build()
-
-        private fun md5(s: String): String =
-            MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
-                .joinToString("") { "%02x".format(it) }
 
         private fun timeNow(): String =
             SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
-
-        /**
-         * 一卡通支付密码加密（对齐官方 H5 CryptoJS 实现）：
-         * 3DES-CBC/Pkcs7，key = GetRandomNumber(New) 返回的随机数右侧补 '0' 到 24 字节，
-         * IV = "12347890"（硬编码），输出标准 Base64。
-         * 注意随机数补零后 key 可能退化（K2==K3），SunJCE 不做弱 key 校验，可直接用。
-         */
-        fun encryptPassword3Des(password: String, random: String): String {
-            val keyBytes = (random + "0".repeat(24)).substring(0, 24).toByteArray(Charsets.UTF_8)
-            val key = javax.crypto.SecretKeyFactory.getInstance("DESede")
-                .generateSecret(javax.crypto.spec.DESedeKeySpec(keyBytes))
-            val cipher = javax.crypto.Cipher.getInstance("DESede/CBC/PKCS5Padding")
-            cipher.init(
-                javax.crypto.Cipher.ENCRYPT_MODE, key,
-                javax.crypto.spec.IvParameterSpec("12347890".toByteArray(Charsets.UTF_8)),
-            )
-            return java.util.Base64.getEncoder()
-                .encodeToString(cipher.doFinal(password.toByteArray(Charsets.UTF_8)))
-        }
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -119,16 +98,6 @@ class YktApi(private val client: OkHttpClient = defaultClient()) {
         r
     }
 
-    /**
-     * 同 [call]，但业务 code != 1 时不抛异常、原样返回响应。
-     * 供缴费下单（PayFeeItemNew code: 1=成功 2=密码错误 其它=失败）等需要区分业务码的写操作使用。
-     */
-    suspend fun callRaw(
-        path: String,
-        params: Map<String, String> = emptyMap(),
-        etToken: String? = null,
-    ): YktResponse = withContext(Dispatchers.IO) { execute(path, params, etToken) }
-
     /** 实际执行：签名 + 请求 + 解析；HTTP 层失败/响应不可解析抛 [YktException] */
     private fun execute(
         path: String,
@@ -139,7 +108,7 @@ class YktApi(private val client: OkHttpClient = defaultClient()) {
         p.putIfAbsent("Time", timeNow())
         val signBase = p.keys.sorted().joinToString("") { "${p[it]}|" }
         val useToken = !etToken.isNullOrEmpty() && SIGN_NO_TOKEN.none { path.contains(it) }
-        p["Sign"] = md5(if (useToken) signBase + etToken else signBase)
+        p["Sign"] = md5Hex(if (useToken) signBase + etToken else signBase)
         p["ContentType"] = "application/json"
 
         val body = FormBody.Builder().apply { p.forEach { (k, v) -> add(k, v) } }.build()
@@ -153,7 +122,7 @@ class YktApi(private val client: OkHttpClient = defaultClient()) {
             // 200 但返回 HTML 错误页等无法解析的情况：统一转业务异常，不把解析栈/乱码抛给上层
             return try {
                 parse(text.trim())
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 throw YktException("服务异常")
@@ -167,10 +136,8 @@ class YktApi(private val client: OkHttpClient = defaultClient()) {
 
     private fun parseJson(text: String): YktResponse {
         val obj = json.decodeFromString<JsonObject>(text)
-        fun str(key: String): String? =
-            (obj[key] as? JsonPrimitive)?.contentOrNull
-        val code = str("code")?.toIntOrNull() ?: str("Code")?.toIntOrNull() ?: -1
-        val msg = str("msg") ?: str("Msg") ?: ""
+        val code = obj.strOrNull("code")?.toIntOrNull() ?: obj.strOrNull("Code")?.toIntOrNull() ?: -1
+        val msg = obj.strOrNull("msg") ?: obj.strOrNull("Msg") ?: ""
         val fields = obj.entries.mapNotNull { (k, v) ->
             (v as? JsonPrimitive)?.contentOrNull?.let { k to it }
         }.toMap()

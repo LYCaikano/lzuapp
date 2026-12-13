@@ -42,6 +42,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import li.lyc.lzuapp.KcbApplication
 import li.lyc.lzuapp.data.repo.FdmRepository
 import li.lyc.lzuapp.util.GeoTransform
 import org.osmdroid.events.MapListener
@@ -144,6 +145,7 @@ private class FenceOverlay(
 private fun rememberMapView(vararg keys: Any?, configure: MapView.() -> Unit): MapView {
     val context = LocalContext.current
     val mapView = remember(*keys) {
+        KcbApplication.ensureOsmdroidConfigured(context)
         MapView(context).apply {
             setTileSource(AmapTileSource())
             minZoomLevel = 3.0
@@ -253,7 +255,7 @@ fun MapPickerPage(
 
     val mapView = rememberMapView(Unit) {
         setMultiTouchControls(true)
-        controller.setZoom(if (initialCenter != null) 16.0 else 10.0)
+        controller.setZoom(16.0)
         controller.setCenter(initialCenter)
         addMapListener(object : MapListener {
             override fun onScroll(event: ScrollEvent): Boolean {

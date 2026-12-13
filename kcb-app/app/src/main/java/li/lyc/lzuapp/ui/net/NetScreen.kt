@@ -1,6 +1,11 @@
 package li.lyc.lzuapp.ui.net
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,6 +14,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,6 +28,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -52,16 +59,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -71,6 +79,10 @@ import kotlinx.coroutines.launch
 import li.lyc.lzuapp.data.AuthStore
 import li.lyc.lzuapp.data.api.LzuSelfService
 import li.lyc.lzuapp.data.repo.NetRepository
+import li.lyc.lzuapp.ui.common.AppSurfaceCard
+import li.lyc.lzuapp.ui.common.PasswordTextField
+import li.lyc.lzuapp.util.ActionCooldown
+import li.lyc.lzuapp.util.viewModelFactory
 
 data class NetUiState(
     val accounts: List<AuthStore.NetAccount> = emptyList(),
@@ -92,16 +104,6 @@ data class NetUiState(
     val kickingId: String? = null,
 )
 
-class NetViewModelFactory(
-    private val repo: NetRepository,
-    private val authStore: AuthStore,
-) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return NetViewModel(repo, authStore) as T
-    }
-}
-
 class NetViewModel(
     private val repo: NetRepository,
     private val authStore: AuthStore,
@@ -117,22 +119,12 @@ class NetViewModel(
     /** 服务状态同步钩子（由 UI 层注入，避免 VM 持有 Context） */
     var onAutoLoginChanged: ((Boolean) -> Unit)? = null
 
-    private var lastActionAt = 0L
-    private fun coolDown(): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - lastActionAt < 500) return false
-        lastActionAt = now
-        return true
-    }
+    private val actionCooldown = ActionCooldown(500L)
+    private fun coolDown(): Boolean = actionCooldown.tryAcquire()
 
     /** 一键登录专用 750ms 冷却（防疯狂点击触发门户风控），与通用 500ms 冷却独立 */
-    private var lastLoginAt = 0L
-    private fun loginCoolDown(): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - lastLoginAt < 750) return false
-        lastLoginAt = now
-        return true
-    }
+    private val loginCooldown = ActionCooldown(750L)
+    private fun loginCoolDown(): Boolean = loginCooldown.tryAcquire()
 
     init {
         viewModelScope.launch {
@@ -199,7 +191,14 @@ class NetViewModel(
         val s = _uiState.value
         val list = s.accounts.filterNot { it.id == id }
         val newActive = if (s.activeId == id) list.firstOrNull()?.id.orEmpty() else s.activeId
-        persist(list, newActive)
+        viewModelScope.launch {
+            authStore.saveNetAccounts(list, newActive)
+            // 删除最后一个账户时关闭自动登录并注销系统网络回调，避免无账号仍常驻监听
+            if (list.isEmpty() && s.autoLogin) {
+                authStore.setNetAutoLogin(false)
+                onAutoLoginChanged?.invoke(false)
+            }
+        }
         _events.tryEmit("已删除账户")
         closeDetail()
     }
@@ -234,7 +233,7 @@ class NetViewModel(
             if (onlineNow && old != null && old.username != account.username) {
                 repo.logout(old.username)
                 // 注销后稍作等待再登录，防止连续操作触发门户风控
-                kotlinx.coroutines.delay(500)
+                delay(500)
             }
             when (val r = repo.login(account.username, account.password,
                 NetRepository.AccountType.fromStorage(account.type))) {
@@ -309,7 +308,7 @@ class NetViewModel(
                     _uiState.value = _uiState.value.copy(
                         devices = _uiState.value.devices?.filterNot { it.id == device.id },
                     )
-                    kotlinx.coroutines.delay(1_500)
+                    delay(1_500)
                     refreshDevices(account)
                 }
                 is NetRepository.NetResult.Err -> _events.tryEmit(r.message)
@@ -331,7 +330,9 @@ fun NetScreen(
     onAutoLoginChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
-    vm: NetViewModel = viewModel(factory = NetViewModelFactory(repository, authStore)),
+    vm: NetViewModel = viewModel(
+        factory = remember(repository, authStore) { viewModelFactory { NetViewModel(repository, authStore) } },
+    ),
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) {
@@ -341,17 +342,17 @@ fun NetScreen(
     BackHandler(enabled = inDetail) { vm.closeDetail() }
 
     // Android 13+ 常驻通知需运行时权限；无论授权结果如何都继续开启（通知仅状态展示）
-    val ctx = androidx.compose.ui.platform.LocalContext.current
-    val notifPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    val ctx = LocalContext.current
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
     ) { }
     val requestNotifPermission: () -> Unit = {
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
-            androidx.core.content.ContextCompat.checkSelfPermission(
-                ctx, android.Manifest.permission.POST_NOTIFICATIONS,
-            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                ctx, Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
         ) {
-            notifPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -394,10 +395,7 @@ fun NetScreen(
                             )
                             Spacer(Modifier.width(4.dp))
                         }
-                        IconButton(onClick = {
-                            vm.refreshStatus()
-                            openAccount?.let(vm::refreshDevices)
-                        }) {
+                        IconButton(onClick = vm::refreshStatus) {
                             Icon(Icons.Default.Refresh, contentDescription = "刷新")
                         }
                         IconButton(onClick = vm::openNew) {
@@ -470,7 +468,7 @@ private fun NetHomeView(state: NetUiState, vm: NetViewModel, modifier: Modifier 
                         Text(
                             "IP：${state.onlineIp}",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
                         )
                     }
                 }
@@ -600,18 +598,34 @@ private fun NetDetailView(
         mutableStateOf(NetRepository.AccountType.fromStorage(account?.type ?: "campus"))
     }
     val active = account != null && account.id == state.activeId
+    var confirmDelete by remember { mutableStateOf(false) }
+
+    if (confirmDelete && account != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("删除账户") },
+            text = { Text("确定删除校园网账户「${account.username}」吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    vm.deleteAccount(account.id)
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+            },
+        )
+    }
 
     Column(
         modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
         // 凭据卡
-        Card(
-            Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-        ) {
+        AppSurfaceCard {
             Column(Modifier.padding(16.dp)) {
                 OutlinedTextField(
                     value = username,
@@ -623,13 +637,10 @@ private fun NetDetailView(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
+                PasswordTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = { Text("上网密码") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    singleLine = true,
+                    label = "上网密码",
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(12.dp))
@@ -669,7 +680,7 @@ private fun NetDetailView(
                     if (!isNew && account != null) {
                         Spacer(Modifier.width(12.dp))
                         OutlinedButton(
-                            onClick = { vm.deleteAccount(account.id) },
+                            onClick = { confirmDelete = true },
                             modifier = Modifier.weight(1f),
                         ) { Text("删除", color = MaterialTheme.colorScheme.error) }
                     }

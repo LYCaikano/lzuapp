@@ -1,13 +1,14 @@
 package li.lyc.lzuapp.ui.ykt
 
 import android.graphics.Bitmap
+import android.graphics.Color
+import androidx.core.graphics.createBitmap
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
-import li.lyc.lzuapp.data.repo.YktRepository
-import li.lyc.lzuapp.data.repo.YktWallet
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -18,6 +19,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import li.lyc.lzuapp.data.repo.YktRepository
+import li.lyc.lzuapp.data.repo.YktWallet
+import li.lyc.lzuapp.util.ActionCooldown
 
 data class YktUiState(
     /** 进入页面时的登录态静默校验中 */
@@ -36,21 +40,14 @@ data class YktUiState(
 /** 付款码自动刷新间隔（用户指定 60 秒；官方 H5 为 70 秒） */
 const val QR_REFRESH_SECONDS = 60
 
-class YktViewModelFactory(private val repo: YktRepository) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return YktViewModel(repo) as T
-    }
-}
-
 class YktViewModel(private val repo: YktRepository) : ViewModel() {
 
     private val _uiState = MutableStateFlow(YktUiState())
     val uiState: StateFlow<YktUiState> = _uiState.asStateFlow()
 
     private var countdownJob: Job? = null
-    private var lastActionAt = 0L
-    private var lastBalanceRefreshAt = 0L
+    private val qrCooldown = ActionCooldown(500L)
+    private val balanceCooldown = ActionCooldown(1_000L)
     /** 付款码连续取码失败次数（≥2 清码显错误态） */
     private var qrFailCount = 0
 
@@ -70,21 +67,12 @@ class YktViewModel(private val repo: YktRepository) : ViewModel() {
         }
     }
 
-    private fun cooldown(): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - lastActionAt < 500) return false
-        lastActionAt = now
-        return true
-    }
-
     /**
      * 刷新余额。1s 纯时间戳节流：冷却内的调用直接丢弃
      * （不排队、冷却结束后也不补发），外部无感知。
      */
     fun refreshBalance() {
-        val now = System.currentTimeMillis()
-        if (now - lastBalanceRefreshAt < 1000) return
-        lastBalanceRefreshAt = now
+        if (!balanceCooldown.tryAcquire()) return
         if (_uiState.value.balanceLoading) return
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(balanceLoading = true)
@@ -99,7 +87,7 @@ class YktViewModel(private val repo: YktRepository) : ViewModel() {
 
     /** 刷新付款码（自动/手动共用；手动有 500ms 冷却） */
     fun refreshQr(manual: Boolean = false, initial: Boolean = false) {
-        if (manual && !cooldown()) return
+        if (manual && !qrCooldown.tryAcquire()) return
         val s = _uiState.value
         if (s.qrLoading) return
         countdownJob?.cancel()
@@ -180,18 +168,15 @@ class YktViewModel(private val repo: YktRepository) : ViewModel() {
         try {
             val size = 720
             // 纠错级别 M：密度与官方 H5 观感接近（默认 L 偏稀疏）；静区由 UI 白底 padding 提供
-            val hints = mapOf(
-                com.google.zxing.EncodeHintType.ERROR_CORRECTION to
-                    com.google.zxing.qrcode.decoder.ErrorCorrectionLevel.M,
-            )
+            val hints = mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M)
             val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size, hints)
             // IntArray 一次 setPixels（逐像素 setPixel 约 52 万次调用，卡顿明显）
             val pixels = IntArray(size * size)
             for (y in 0 until size) for (x in 0 until size) {
                 pixels[y * size + x] =
-                    if (matrix.get(x, y)) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                    if (matrix.get(x, y)) Color.BLACK else Color.WHITE
             }
-            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+            val bmp = createBitmap(size, size, Bitmap.Config.RGB_565)
             bmp.setPixels(pixels, 0, size, 0, 0, size, size)
             bmp
         } catch (e: CancellationException) {

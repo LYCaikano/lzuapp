@@ -10,6 +10,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import kotlinx.coroutines.runBlocking
 import li.lyc.lzuapp.KcbApplication
+import li.lyc.lzuapp.data.repo.NetRepository
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 校园网自动登录的注册入口：用 PendingIntent 版 NetworkCallback 监听 Wi-Fi 事件。
@@ -52,8 +54,7 @@ class NetCallbackReceiver : BroadcastReceiver() {
         const val ACTION = "li.lyc.lzuapp.action.CAMPUS_NETWORK_EVENT"
         private const val DEBOUNCE_MS = 30_000L
 
-        @Volatile
-        private var lastAttemptAt = 0L
+        private val lastAttemptAt = AtomicLong(0L)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -65,16 +66,17 @@ class NetCallbackReceiver : BroadcastReceiver() {
                 val c = runBlocking { container.authStore.current() }
                 if (!c.netAutoLogin || c.activeNetAccount == null) return@Thread
                 val now = System.currentTimeMillis()
-                if (now - lastAttemptAt < DEBOUNCE_MS) return@Thread
+                val prev = lastAttemptAt.get()
+                if (now - prev < DEBOUNCE_MS) return@Thread
                 val repo = container.netRepository
                 if (repo.wifiNetwork() == null) return@Thread // 断开事件/无 Wi-Fi
                 when (val r = runBlocking { repo.status() }) {
-                    is li.lyc.lzuapp.data.repo.NetRepository.NetResult.Ok ->
+                    is NetRepository.NetResult.Ok ->
                         if (r.data.online) return@Thread // 已在线，无需动作
                     // 门户不可达（非校园网）：静默
-                    is li.lyc.lzuapp.data.repo.NetRepository.NetResult.Err -> return@Thread
+                    is NetRepository.NetResult.Err -> return@Thread
                 }
-                lastAttemptAt = now
+                if (!lastAttemptAt.compareAndSet(prev, now)) return@Thread
                 NetAuthService.start(context)
             } finally {
                 pending.finish()

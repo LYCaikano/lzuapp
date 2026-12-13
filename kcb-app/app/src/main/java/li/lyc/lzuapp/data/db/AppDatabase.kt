@@ -74,6 +74,9 @@ interface HiddenCourseDao {
 
     @Query("DELETE FROM hidden_courses WHERE kch = :kch")
     suspend fun deleteByKch(kch: String)
+
+    @Query("DELETE FROM hidden_courses")
+    suspend fun deleteAll()
 }
 
 @Database(

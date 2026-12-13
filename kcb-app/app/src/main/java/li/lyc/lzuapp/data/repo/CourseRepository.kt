@@ -3,19 +3,12 @@ package li.lyc.lzuapp.data.repo
 import android.content.Context
 import android.util.Log
 import androidx.room.withTransaction
-import li.lyc.lzuapp.data.AuthStore
-import li.lyc.lzuapp.data.api.ApiException
-import li.lyc.lzuapp.data.api.LzuApi
-import li.lyc.lzuapp.data.api.model.CourseData
-import li.lyc.lzuapp.data.db.AppDatabase
-import li.lyc.lzuapp.data.db.CourseEntity
-import li.lyc.lzuapp.data.db.SemesterEntity
-import li.lyc.lzuapp.ui.schedule.sectionRange
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,7 +20,26 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import li.lyc.lzuapp.BuildConfig
+import li.lyc.lzuapp.data.AuthStore
+import li.lyc.lzuapp.data.api.ApiException
+import li.lyc.lzuapp.data.api.LzuApi
+import li.lyc.lzuapp.data.api.model.CourseData
+import li.lyc.lzuapp.data.db.AppDatabase
+import li.lyc.lzuapp.data.db.CourseEntity
+import li.lyc.lzuapp.data.db.HiddenCourseEntity
+import li.lyc.lzuapp.data.db.SemesterEntity
+import li.lyc.lzuapp.net.DebugTls
+import li.lyc.lzuapp.net.NetAutoLogin
+import li.lyc.lzuapp.ui.schedule.sectionRange
+import li.lyc.lzuapp.util.md5Hex
+import li.lyc.lzuapp.util.normalizeWeekString
+import li.lyc.lzuapp.util.parseWeekSet
+import li.lyc.lzuapp.util.runSuspendCatching
+import li.lyc.lzuapp.util.str
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface LoginResult {
@@ -58,6 +70,8 @@ class CourseRepository(
     private val authStore: AuthStore,
     private val db: AppDatabase,
 ) {
+    /** 由 AppContainer 注入的跨模块退出清理钩子（辅导猫会话/邮箱 sid/照片库/WebView Cookie 等）。 */
+    var onLogoutCleanup: (suspend () -> Unit)? = null
 
     // ---------- 登录 ----------
 
@@ -161,21 +175,19 @@ class CourseRepository(
             if (e is CancellationException) throw e
             Log.e("Kcb", "login failed", e)
             // 登录错误详情落盘仅 debug 包（含堆栈/服务端报错，release 完全不写）
-            if (li.lyc.lzuapp.BuildConfig.DEBUG) runCatching {
+            if (BuildConfig.DEBUG) runCatching {
                 // 超过 64KB 截断重写，防止无限增长
                 val f = context.getFileStreamPath("login_err.log")
                 val mode = if (f != null && f.length() > 64 * 1024) Context.MODE_PRIVATE
                 else Context.MODE_APPEND
                 context.openFileOutput("login_err.log", mode).use {
-                    it.write(("${System.currentTimeMillis()} ${e::class.java.name}: ${e.message}\n").toByteArray())
-                    e.stackTraceToString().forEach { line ->
-                        it.write((line + "\n").toByteArray())
-                    }
+                    it.write("${System.currentTimeMillis()} ${e::class.java.name}: ${e.message}\n".toByteArray())
+                    it.write("${e.stackTraceToString()}\n".toByteArray())
                 }
             }
             LoginResult.Failed(
                 cleanMsg(e.message),
-                if (e is java.io.IOException) SyncFailReason.NETWORK else SyncFailReason.OTHER,
+                if (e is IOException) SyncFailReason.NETWORK else SyncFailReason.OTHER,
             )
         },
     )
@@ -312,12 +324,10 @@ class CourseRepository(
             if (it is CancellationException) throw it
             null
         } ?: return null
-        fun str(key: String): String =
-            (u[key] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
         return AuthStore.UserInfoSnapshot(
-            userName = str("xm"),
-            college = str("dwmc"),
-            xykh = str("xykh"),
+            userName = u.str("xm"),
+            college = u.str("dwmc"),
+            xykh = u.str("xykh"),
         )
     }
 
@@ -351,7 +361,7 @@ class CourseRepository(
 
     // ---------- 隐藏系统课程（纯本地，不参与同步） ----------
 
-    fun observeHidden(): Flow<List<li.lyc.lzuapp.data.db.HiddenCourseEntity>> =
+    fun observeHidden(): Flow<List<HiddenCourseEntity>> =
         db.hiddenCourseDao().observeAll()
 
     /** 隐藏课程。weeks 含 0 = 全部周（清掉旧条目只留 0）；否则按周逐条写入 */
@@ -359,10 +369,10 @@ class CourseRepository(
         if (weeks.isEmpty()) return
         if (0 in weeks) {
             db.hiddenCourseDao().deleteByKch(kch)
-            db.hiddenCourseDao().insertAll(listOf(li.lyc.lzuapp.data.db.HiddenCourseEntity(kch, 0)))
+            db.hiddenCourseDao().insertAll(listOf(HiddenCourseEntity(kch, 0)))
         } else {
             db.hiddenCourseDao().insertAll(
-                weeks.sorted().map { li.lyc.lzuapp.data.db.HiddenCourseEntity(kch, it) },
+                weeks.sorted().map { HiddenCourseEntity(kch, it) },
             )
         }
     }
@@ -439,7 +449,7 @@ class CourseRepository(
             var lastErr: Throwable? = null
             var authDead = false
             for (attempt in 0..2) {
-                val light = runCatching {
+                val light = runSuspendCatching {
                     val st = api.getSt(s.loginToken, s.gatewayToken).getOrThrow()
                     api.accessTokenBySt(st).getOrThrow().accessToken.orEmpty()
                 }
@@ -449,13 +459,12 @@ class CourseRepository(
                     return Result.failure(Exception("登录状态已变化"))
                 }
                 val e = light.exceptionOrNull() ?: continue
-                if (e is CancellationException) throw e
                 lastErr = e
-                if (e !is java.io.IOException) {
+                if (e !is IOException) {
                     authDead = true // 服务端明确拒绝（如 10004），重试无意义
                     break
                 }
-                if (attempt < 2) kotlinx.coroutines.delay(800) // 网络抖动稍候重试
+                if (attempt < 2) delay(800) // 网络抖动稍候重试
             }
             if (!authDead && lastErr != null) return Result.failure(lastErr)
         }
@@ -597,7 +606,7 @@ class CourseRepository(
         // 会逼近 access_token 的 120s 寿命红线；任一周失败整轮抛错走自愈，
         // 绝不用半拉子数据覆盖本地缓存。
         val totalWeeks = xlxx?.zzs?.toIntOrNull()?.takeIf { it > 0 } ?: 20
-        val officialByKey = java.util.concurrent.ConcurrentHashMap<String, CourseData>()
+        val officialByKey = ConcurrentHashMap<String, CourseData>()
         coroutineScope {
             val permits = Semaphore(4)
             (1..totalWeeks).map { zc ->
@@ -626,13 +635,13 @@ class CourseRepository(
             officialCourses = officialByKey.map { (key, c) ->
                 CourseEntity(
                     // 正式课 kch 服务端不具备唯一性（多为 "0"）：内容哈希做主键，跨同步稳定
-                    kch = "off_" + md5(key),
+                    kch = "off_" + md5Hex(key),
                     kcmc = c.kcmc.orEmpty(),
                     jsxm = c.jsxm,
                     jc = c.jc ?: "00000000000000",
                     skjsl = c.skjsl,
                     skxql = c.skxql?.toIntOrNull() ?: 1,
-                    week = normalizeWeek(c.week),
+                    week = normalizeWeekString(c.week),
                     bs = c.bs ?: "1",
                     xykh = c.xykh,
                     xn = c.xn,
@@ -787,18 +796,9 @@ class CourseRepository(
     /** 正式课内容去重键（kcrq 每次课不同，不参与；week 归一化后参与） */
     private fun officialKey(c: CourseData): String = listOf(
         c.kcmc.orEmpty(), c.jsxm.orEmpty(), c.skxql.orEmpty(), c.jc.orEmpty(),
-        normalizeWeek(c.week), c.bs.orEmpty(), c.skjsl.orEmpty(),
+        normalizeWeekString(c.week), c.bs.orEmpty(), c.skjsl.orEmpty(),
         c.xn.orEmpty(), c.xqm?.toString().orEmpty(),
     ).joinToString("|")
-
-    /** week 归一化：",12,14," 与 "12,14" 统一为 "12,14"（空段/非数字丢弃，升序） */
-    private fun normalizeWeek(week: String?): String =
-        week.orEmpty().split(',').mapNotNull { it.trim().toIntOrNull() }
-            .distinct().sorted().joinToString(",")
-
-    private fun md5(s: String): String =
-        java.security.MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
 
     /** 课程去重键：同学期、同时间、同名视为同课 */
     private data class CourseKey(
@@ -830,12 +830,8 @@ class CourseRepository(
             c.isCustom && c.skxql == day && c.kch != excludeKch &&
                 c.xn == xn && c.xqm == xqm &&
                 c.sectionRange().let { (s, e) -> start <= e && s <= end } &&
-                (weeks == null || parseWeeks(c.week).intersect(weeks).isNotEmpty())
+                (weeks == null || parseWeekSet(c.week).intersect(weeks).isNotEmpty())
         }
-
-    /** week 字符串 ",12,14," -> {12, 14}（容错空段/非数字） */
-    private fun parseWeeks(week: String): Set<Int> =
-        week.split(',').mapNotNull { it.trim().toIntOrNull() }.toSet()
 
     /** 生成本地自定义课程 ID（时间戳+随机） */
     private fun localKch(): String = "local${System.currentTimeMillis()}${(1000..9999).random()}"
@@ -852,9 +848,11 @@ class CourseRepository(
             try {
                 val token = ensureAccessToken().getOrThrow()
                 return block(token)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastError = e
-                if (e is java.io.IOException) throw e
+                if (e is IOException) throw e
                 forceReauth().getOrElse { throw it }
             }
         }
@@ -886,11 +884,13 @@ class CourseRepository(
                 db.courseDao().delete(entity)
                 SyncResult.Failed("云端保存失败（${r.message}），请重试")
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("Kcb", "addCustomCourse exception", e)
             db.courseDao().delete(entity)
             SyncResult.Failed(
-                if (e is java.io.IOException) "无网络，请检查网络后重试"
+                if (e is IOException) "无网络，请检查网络后重试"
                 else "云端保存失败，请重试：${cleanMsg(e.message)}"
             )
         }
@@ -931,10 +931,12 @@ class CourseRepository(
                 }
             }
             SyncResult.Success
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("Kcb", "deleteCustomCourse exception", e)
             SyncResult.Failed(
-                if (e is java.io.IOException) "无网络，课程已从本地移除但云端未删除"
+                if (e is IOException) "无网络，课程已从本地移除但云端未删除"
                 else "${cleanMsg(e.message)}，课程可能再次出现"
             )
         }
@@ -966,21 +968,23 @@ class CourseRepository(
     }
 
     suspend fun logout() {
-        li.lyc.lzuapp.net.DebugTls.setEnabled(false)
+        DebugTls.setEnabled(false)
         // 先使所有尚未提交及排队中的认证失效，再等待在途认证退出认证锁。
         authGeneration.incrementAndGet()
         withContext(NonCancellable) {
             authMutex.withLock {
                 try {
                     pendingCourseSync.value = null
+                    runCatching { onLogoutCleanup?.invoke() }
                     authStore.clearAccountData()
                     db.courseDao().deleteAll()
                     db.semesterDao().clear()
+                    db.hiddenCourseDao().deleteAll()
                 } finally {
                     try {
-                        li.lyc.lzuapp.net.NetAutoLogin.syncState(context, false)
+                        NetAutoLogin.syncState(context, false)
                     } finally {
-                        // 课程、个人数据和网络回调清理后，最后撤销驱动 UI 切换的登录态。
+                        // 课程、个人数据、跨模块会话和网络回调清理后，最后撤销驱动 UI 切换的登录态。
                         authStore.clearLoginState()
                     }
                 }

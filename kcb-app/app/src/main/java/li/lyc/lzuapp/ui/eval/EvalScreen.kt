@@ -50,7 +50,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,9 +60,12 @@ import li.lyc.lzuapp.data.api.model.EvalCourse
 import li.lyc.lzuapp.data.api.model.EvalQuestion
 import li.lyc.lzuapp.data.api.model.EvalTask
 import li.lyc.lzuapp.data.repo.EvalRepository
-
-/** 已完成/已评标签绿 */
-private val DoneGreen = Color(0xFF43A047)
+import li.lyc.lzuapp.theme.AppSemanticColors
+import li.lyc.lzuapp.ui.common.EmptyStateBox
+import li.lyc.lzuapp.ui.common.ErrorStateBox
+import li.lyc.lzuapp.ui.common.LoadingStateBox
+import li.lyc.lzuapp.ui.common.StatusBadge
+import li.lyc.lzuapp.util.viewModelFactory
 
 /**
  * 学生评教页：任务 → 课程 → 合讲教师 → 表单（普通课程跳过教师列表）。
@@ -75,7 +77,7 @@ fun EvalScreen(
     repository: EvalRepository,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    vm: EvalViewModel = viewModel(factory = EvalViewModelFactory(repository)),
+    vm: EvalViewModel = viewModel(factory = remember(repository) { viewModelFactory { EvalViewModel(repository) } }),
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -239,9 +241,9 @@ private fun BatchBar(state: EvalUiState, vm: EvalViewModel) {
 @Composable
 private fun TaskListView(state: EvalUiState, vm: EvalViewModel) {
     when {
-        state.loading -> LoadingBox()
-        state.error != null -> ErrorBox(state.error, vm::retry)
-        state.tasks.isEmpty() -> EmptyBox("暂无评教任务")
+        state.loading -> LoadingStateBox()
+        state.error != null -> ErrorStateBox(state.error, onRetry = vm::retry)
+        state.tasks.isEmpty() -> EmptyStateBox("暂无评教任务")
         else -> LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
@@ -310,14 +312,7 @@ private fun StatusChip(status: String) {
         "进行中" -> MaterialTheme.colorScheme.primary to MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.onSurfaceVariant to MaterialTheme.colorScheme.surfaceVariant
     }
-    Surface(color = bg, shape = RoundedCornerShape(6.dp)) {
-        Text(
-            status,
-            Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = fg,
-        )
-    }
+    StatusBadge(text = status, containerColor = bg, contentColor = fg)
 }
 
 // ---------- 课程列表 ----------
@@ -325,9 +320,9 @@ private fun StatusChip(status: String) {
 @Composable
 private fun CourseListView(state: EvalUiState, vm: EvalViewModel) {
     when {
-        state.loading -> LoadingBox()
-        state.error != null -> ErrorBox(state.error, vm::retry)
-        state.courses.isEmpty() -> EmptyBox("暂无可评课程")
+        state.loading -> LoadingStateBox()
+        state.error != null -> ErrorStateBox(state.error, onRetry = vm::retry)
+        state.courses.isEmpty() -> EmptyStateBox("暂无可评课程")
         else -> LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
@@ -422,16 +417,10 @@ private fun CourseEvaluationStatusChip(course: EvalCourse) {
 
 @Composable
 private fun EvaluationStatusChip(done: Boolean, text: String? = null) {
-    val fg = if (done) DoneGreen else MaterialTheme.colorScheme.onSurfaceVariant
-    val bg = if (done) DoneGreen.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant
-    Surface(color = bg, shape = RoundedCornerShape(6.dp)) {
-        Text(
-            text ?: if (done) "已评" else "未评",
-            Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            style = MaterialTheme.typography.labelSmall,
-            color = fg,
-        )
-    }
+    val doneColor = AppSemanticColors.success
+    val fg = if (done) doneColor else MaterialTheme.colorScheme.onSurfaceVariant
+    val bg = if (done) doneColor.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant
+    StatusBadge(text = text ?: if (done) "已评" else "未评", containerColor = bg, contentColor = fg)
 }
 
 // ---------- 合讲教师列表 ----------
@@ -439,9 +428,9 @@ private fun EvaluationStatusChip(done: Boolean, text: String? = null) {
 @Composable
 private fun TeacherListView(state: EvalUiState, vm: EvalViewModel) {
     when {
-        state.loading -> LoadingBox()
-        state.error != null -> ErrorBox(state.error, vm::retry)
-        state.teachers.isEmpty() -> EmptyBox("暂无合讲教师")
+        state.loading -> LoadingStateBox()
+        state.error != null -> ErrorStateBox(state.error, onRetry = vm::retry)
+        state.teachers.isEmpty() -> EmptyStateBox("暂无合讲教师")
         else -> LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
@@ -491,9 +480,9 @@ private fun TeacherRow(teacher: EvalCourse, openable: Boolean, onClick: () -> Un
 @Composable
 private fun FormView(state: EvalUiState, vm: EvalViewModel) {
     when {
-        state.loading -> LoadingBox()
-        state.error != null -> ErrorBox(state.error, vm::retry)
-        state.questions.isEmpty() -> EmptyBox("暂无评价题目")
+        state.loading -> LoadingStateBox()
+        state.error != null -> ErrorStateBox(state.error, onRetry = vm::retry)
+        state.questions.isEmpty() -> EmptyStateBox("暂无评价题目")
         else -> {
             val listState = rememberLazyListState()
             // 校验失败：滚动到第一道未答必答题
@@ -554,18 +543,24 @@ private fun flatIndexOf(questions: List<EvalQuestion>, qid: Long): Int {
 private fun FormHeader(state: EvalUiState) {
     val c = state.course ?: return
     val target = if (c.pjtype == "hjjspj") "该教师" else "该课程"
+    val secondaryOnPrimary = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
     Card(
         Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
-            Text(c.coursename, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(
+                c.coursename,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
             if (c.teachername.isNotEmpty()) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     if (c.pjtype == "hjjspj") "评价教师：${c.teachername}" else "授课教师：${c.teachername}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = secondaryOnPrimary,
                 )
             }
             if (state.questions.any { it.isscored == "是" && it.type == "单选题" }) {
@@ -573,7 +568,7 @@ private fun FormHeader(state: EvalUiState) {
                 Text(
                     "当前总分：${fmtScore(state.totalScore)}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = secondaryOnPrimary,
                 )
             }
             if (state.readonly) {
@@ -581,14 +576,14 @@ private fun FormHeader(state: EvalUiState) {
                 Text(
                     "${target}已评价，仅供查看",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = secondaryOnPrimary,
                 )
             } else if (c.isEvaluated) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "${target}已评价，可修改后重新提交",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = secondaryOnPrimary,
                 )
             }
         }
@@ -727,41 +722,6 @@ private fun SubmitBar(state: EvalUiState, vm: EvalViewModel) {
                 }
             }
         }
-    }
-}
-
-// ---------- 通用状态块 ----------
-
-@Composable
-private fun LoadingBox() {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
-    }
-}
-
-@Composable
-private fun ErrorBox(error: String?, onRetry: () -> Unit) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                error ?: "加载失败",
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Spacer(Modifier.height(12.dp))
-            TextButton(onClick = onRetry) { Text("重试") }
-        }
-    }
-}
-
-@Composable
-private fun EmptyBox(text: String) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Text(
-            text,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 

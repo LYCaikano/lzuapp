@@ -1,8 +1,9 @@
 package li.lyc.lzuapp.ui.eval
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,6 +14,7 @@ import li.lyc.lzuapp.data.api.model.EvalQuestion
 import li.lyc.lzuapp.data.api.model.EvalTask
 import li.lyc.lzuapp.data.repo.EvalDataSource
 import li.lyc.lzuapp.data.repo.EvalRepository
+import li.lyc.lzuapp.util.ActionCooldown
 
 /** 任务列表 → 课程列表 → 合讲教师列表 → 评教表单；普通课程跳过教师列表 */
 enum class EvalPage { TASKS, COURSES, TEACHERS, FORM }
@@ -67,21 +69,14 @@ data class EvalUiState(
         get() = singleAnswers.isNotEmpty() || textAnswers.values.any { it.isNotBlank() }
 }
 
-class EvalViewModelFactory(private val repo: EvalRepository) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return EvalViewModel(repo) as T
-    }
-}
-
 class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
 
     private val _uiState = MutableStateFlow(EvalUiState())
     val uiState: StateFlow<EvalUiState> = _uiState.asStateFlow()
 
-    private var batchPreviewJob: kotlinx.coroutines.Job? = null
+    private var batchPreviewJob: Job? = null
     private var stopBatch = false
-    private var lastActionAt = 0L
+    private val actionCooldown = ActionCooldown()
     private var coursesGeneration = 0L
     private var teachersGeneration = 0L
 
@@ -89,13 +84,7 @@ class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
         loadTasks()
     }
 
-    private fun cooldown(): Boolean {
-        if (_uiState.value.blocksBack) return false
-        val now = System.currentTimeMillis()
-        if (now - lastActionAt < 500) return false
-        lastActionAt = now
-        return true
-    }
+    private fun cooldown(): Boolean = !_uiState.value.blocksBack && actionCooldown.tryAcquire()
 
     fun loadTasks() {
         if (_uiState.value.blocksBack) return
@@ -225,19 +214,20 @@ class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
     private fun List<EvalCourse>.hasEvaluatedTarget(target: EvalCourse): Boolean =
         any { it.isEvaluated && sameEvaluationTarget(it, target) }
 
-    private suspend fun refreshCoursesAfterSubmit(task: EvalTask, target: EvalCourse) {
-        val request = ++coursesGeneration
+    /** 提交后轮询刷新课程或合讲教师列表（最多 2 次），直到目标项已更新为已评或放弃并提示。 */
+    private suspend fun refreshListAfterSubmit(
+        target: EvalCourse,
+        isStillCurrent: () -> Boolean,
+        fetch: suspend () -> EvalRepository.EvalResult<List<EvalCourse>>,
+        applyList: (EvalUiState, List<EvalCourse>) -> EvalUiState,
+    ) {
         repeat(2) { attempt ->
             delay(if (attempt == 0) 500L else 1200L)
-            if (!isCurrentCourseRequest(task, request)) return
-            when (val r = repo.courses(task)) {
+            if (!isStillCurrent()) return
+            when (val r = fetch()) {
                 is EvalRepository.EvalResult.Ok -> {
-                    if (!isCurrentCourseRequest(task, request)) return
-                    _uiState.value = _uiState.value.copy(
-                        loading = false,
-                        courses = r.data,
-                        error = null,
-                    )
+                    if (!isStillCurrent()) return
+                    _uiState.value = applyList(_uiState.value.copy(loading = false, error = null), r.data)
                     if (r.data.hasEvaluatedTarget(target)) return
                     if (attempt == 1) {
                         _uiState.value = _uiState.value.copy(
@@ -246,7 +236,7 @@ class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
                     }
                 }
                 is EvalRepository.EvalResult.Err -> {
-                    if (!isCurrentCourseRequest(task, request)) return
+                    if (!isStillCurrent()) return
                     _uiState.value = _uiState.value.copy(loading = false, error = null)
                     if (attempt == 1) {
                         _uiState.value = _uiState.value.copy(
@@ -255,10 +245,20 @@ class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
                     }
                 }
             }
-            if (attempt == 0 && isCurrentCourseRequest(task, request)) {
+            if (attempt == 0 && isStillCurrent()) {
                 _uiState.value = _uiState.value.copy(loading = true)
             }
         }
+    }
+
+    private suspend fun refreshCoursesAfterSubmit(task: EvalTask, target: EvalCourse) {
+        val request = ++coursesGeneration
+        refreshListAfterSubmit(
+            target = target,
+            isStillCurrent = { isCurrentCourseRequest(task, request) },
+            fetch = { repo.courses(task) },
+            applyList = { state, list -> state.copy(courses = list) },
+        )
     }
 
     private suspend fun refreshTeachersAfterSubmit(
@@ -267,38 +267,12 @@ class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
         target: EvalCourse,
     ) {
         val request = ++teachersGeneration
-        repeat(2) { attempt ->
-            delay(if (attempt == 0) 500L else 1200L)
-            if (!isCurrentTeacherRequest(parent, request)) return
-            when (val r = repo.teachers(task, parent)) {
-                is EvalRepository.EvalResult.Ok -> {
-                    if (!isCurrentTeacherRequest(parent, request)) return
-                    _uiState.value = _uiState.value.copy(
-                        loading = false,
-                        teachers = r.data,
-                        error = null,
-                    )
-                    if (r.data.hasEvaluatedTarget(target)) return
-                    if (attempt == 1) {
-                        _uiState.value = _uiState.value.copy(
-                            message = "提交成功，但列表尚未更新，请稍后刷新",
-                        )
-                    }
-                }
-                is EvalRepository.EvalResult.Err -> {
-                    if (!isCurrentTeacherRequest(parent, request)) return
-                    _uiState.value = _uiState.value.copy(loading = false, error = null)
-                    if (attempt == 1) {
-                        _uiState.value = _uiState.value.copy(
-                            message = "提交成功，但列表刷新失败，请稍后刷新",
-                        )
-                    }
-                }
-            }
-            if (attempt == 0 && isCurrentTeacherRequest(parent, request)) {
-                _uiState.value = _uiState.value.copy(loading = true)
-            }
-        }
+        refreshListAfterSubmit(
+            target = target,
+            isStillCurrent = { isCurrentTeacherRequest(parent, request) },
+            fetch = { repo.teachers(task, parent) },
+            applyList = { state, list -> state.copy(teachers = list) },
+        )
     }
 
     fun openTeacher(teacher: EvalCourse) {
@@ -580,7 +554,7 @@ class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
             try {
                 val plan = EvalBatchRunner(repo).preview(taskId)
                 _uiState.value = _uiState.value.copy(batchPreparing = false, batchPlan = plan)
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _uiState.value = _uiState.value.copy(batchPreparing = false, batchPreviewError = e.message ?: "预览失败")

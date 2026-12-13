@@ -38,6 +38,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,25 +47,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
+import androidx.core.graphics.toColorInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.flow.first
 import li.lyc.lzuapp.data.db.CourseEntity
 import li.lyc.lzuapp.data.repo.CourseRepository
 import li.lyc.lzuapp.ui.schedule.SLOT_LABELS
-import kotlinx.coroutines.flow.first
-
-class AddCourseViewModelFactory(private val repo: CourseRepository) : ViewModelProvider.Factory {
-    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        @Suppress("UNCHECKED_CAST")
-        return AddCourseViewModel(repo) as T
-    }
-}
-
-@Composable
-fun rememberAddCourseViewModelFactory(repository: CourseRepository): AddCourseViewModelFactory =
-    remember(repository) { AddCourseViewModelFactory(repository) }
+import li.lyc.lzuapp.util.viewModelFactory
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,14 +64,14 @@ fun AddCourseScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     editCourse: CourseEntity? = null,
-    vm: AddCourseViewModel = viewModel(factory = rememberAddCourseViewModelFactory(repository)),
+    vm: AddCourseViewModel = viewModel(factory = remember(repository) { viewModelFactory { AddCourseViewModel(repository) } }),
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
 
     // 每次进入页面重置表单并监听保存完成：
     // 保存成功是一次性事件（savedEvents），VM 内世代校验保证上次仍在飞行的
     // 保存协程完成时不会误触发本表单的关闭
-    androidx.compose.runtime.LaunchedEffect(Unit) {
+    LaunchedEffect(Unit) {
         vm.reset()
         vm.load(totalWeeks, editCourse)
         vm.savedEvents.first()
@@ -89,7 +79,7 @@ fun AddCourseScreen(
     }
 
     // 校历异步加载完成后 totalWeeks 变化：仅刷新周次 chips 数量，不清空已选内容
-    androidx.compose.runtime.LaunchedEffect(totalWeeks) {
+    LaunchedEffect(totalWeeks) {
         vm.updateTotalWeeks(totalWeeks)
     }
 
@@ -198,7 +188,7 @@ fun AddCourseScreen(
                         Modifier
                             .size(36.dp)
                             .background(
-                                runCatching { Color(android.graphics.Color.parseColor(c)) }
+                                runCatching { Color(c.toColorInt()) }
                                     .getOrDefault(Color.Gray),
                                 RoundedCornerShape(10.dp),
                             )

@@ -4,7 +4,7 @@ import li.lyc.lzuapp.data.api.ApiException
 import li.lyc.lzuapp.data.api.LzuApi
 import li.lyc.lzuapp.data.api.model.GradeRecord
 import li.lyc.lzuapp.data.api.model.StuXqItem
-import kotlinx.coroutines.CancellationException
+import java.io.IOException
 
 /**
  * 成绩查询仓库（wdcj 接口，认证复用课表 access_token 链）。
@@ -21,42 +21,27 @@ class GradeRepository(
     }
 
     private suspend fun <T> withToken(block: suspend (String) -> T): GradeResult<T> {
-        var forceRefreshed = false
-        var networkAttempts = 0
-        while (true) {
-            val token = courseRepo.validAccessToken().getOrElse { e ->
-                return GradeResult.Err(if (e is java.io.IOException) "无网络" else "登录状态失效")
-            }
-            try {
-                return GradeResult.Ok(block(token))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ApiException) {
-                if (e.message?.startsWith("10004") == true && !forceRefreshed) {
-                    forceRefreshed = true
-                    val t2 = courseRepo.forceAccessToken().getOrElse {
-                        return GradeResult.Err("登录状态失效")
-                    }
-                    try {
-                        return GradeResult.Ok(block(t2))
-                    } catch (e2: CancellationException) {
-                        throw e2
-                    } catch (e2: Exception) {
-                        return GradeResult.Err(friendlyMessage(e2.message) ?: "加载失败，请重试")
-                    }
+        var forcedToken: String? = null
+        return executeWithRetry(
+            retryOnNetwork = true,
+            isAuthError = { it is ApiException && it.message?.startsWith("10004") == true },
+            onAuthError = {
+                forcedToken = courseRepo.forceAccessToken().getOrThrow()
+            },
+        ) {
+            val token = forcedToken?.also { forcedToken = null }
+                ?: courseRepo.validAccessToken().getOrThrow()
+            block(token)
+        }.fold(
+            onSuccess = { GradeResult.Ok(it) },
+            onFailure = { e ->
+                when (e) {
+                    is IOException -> GradeResult.Err("无网络")
+                    is ApiException -> GradeResult.Err(friendlyMessage(e.message) ?: "加载失败")
+                    else -> GradeResult.Err(e.message?.ifBlank { null } ?: "登录状态失效")
                 }
-                return GradeResult.Err(friendlyMessage(e.message) ?: "加载失败")
-            } catch (e: java.io.IOException) {
-                networkAttempts++
-                if (networkAttempts < 3) {
-                    kotlinx.coroutines.delay(500)
-                    continue
-                }
-                return GradeResult.Err("无网络")
-            } catch (e: Exception) {
-                return GradeResult.Err(e.message ?: "加载失败")
-            }
-        }
+            },
+        )
     }
 
     /** 网关 5xx（后端挂起/维护，如 wdcj 504 Gateway Timeout）转为可读提示 */
