@@ -64,7 +64,7 @@ class CashierActivity : ComponentActivity() {
             finish()
             return
         }
-        expectedOrderNum = url.toUri().getQueryParameter("out_trade_no")
+        expectedOrderNum = runCatching { url.toUri().getQueryParameter("out_trade_no") }.getOrNull()
         palette = resolveWebChromePalette()
         buildContent()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -84,9 +84,6 @@ class CashierActivity : ComponentActivity() {
     }
 
     private fun buildContent() {
-        val chrome = createWebChromeViews("收银台", palette)
-        webContainer = chrome.webContainer
-
         // 结果覆盖层（轮询中/成功/失败）
         overlayText = TextView(this).apply {
             textSize = 15f
@@ -106,8 +103,10 @@ class CashierActivity : ComponentActivity() {
             addView(overlayText, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpToPx(12) })
             addView(overlayButton, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dpToPx(16) })
         }
-        chrome.root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
-        setContentView(chrome.root)
+        val chrome = installWebChromeContent("收银台", palette) { root ->
+            root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        }
+        webContainer = chrome.webContainer
     }
 
     private fun render() {

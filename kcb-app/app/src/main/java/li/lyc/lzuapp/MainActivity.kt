@@ -59,6 +59,8 @@ import li.lyc.lzuapp.ui.profile.ProfileScreen
 import li.lyc.lzuapp.ui.schedule.CourseSyncDialog
 import li.lyc.lzuapp.ui.schedule.ScheduleScreen
 import li.lyc.lzuapp.ui.schedule.ScheduleViewModel
+import li.lyc.lzuapp.ui.update.UpdateDialogHost
+import li.lyc.lzuapp.ui.update.UpdateViewModel
 import li.lyc.lzuapp.ui.ykt.BillScreen
 import li.lyc.lzuapp.ui.ykt.CashierActivity
 import li.lyc.lzuapp.ui.ykt.ElecActivity
@@ -111,6 +113,11 @@ class MainActivity : ComponentActivity() {
                         viewModelFactory { ScheduleViewModel(container.repository, container.authStore) }
                     },
                 )
+                val updateVm: UpdateViewModel = viewModel(
+                    factory = remember(container) {
+                        viewModelFactory { UpdateViewModel(container.updateRepository, container.authStore) }
+                    },
+                )
                 val semester by scheduleVm.semester.collectAsStateWithLifecycle()
                 val courseSyncWarning by scheduleVm.courseSyncWarning.collectAsStateWithLifecycle()
 
@@ -151,7 +158,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // 历史明文/v1 敏感字段一次性升级为 v2 信封加密（后台线程执行，已升级时直接跳过）
                 LaunchedEffect(Unit) { container.authStore.migrateEncryption() }
-                // 校园网自动登录 Wi-Fi 事件回调按开关同步（复用已收集的 authState，避免重复读取解密）
+                // 校园网自动登录 Wi-Fi 事件回调同步 + 启动自动检查更新（均复用已收集的 authState）
                 LaunchedEffect(authState != null) {
                     val c = authState ?: return@LaunchedEffect
                     if (!netAutoLoginSynced) {
@@ -161,6 +168,7 @@ class MainActivity : ComponentActivity() {
                             c.netAutoLogin && c.activeNetAccount != null,
                         )
                     }
+                    updateVm.checkOnLaunch(c)
                 }
 
                 // 添加/编辑课程页：系统返回手势/返回键回到课表页（而非直接退出到桌面）
@@ -335,6 +343,7 @@ class MainActivity : ComponentActivity() {
                                         else -> ProfileScreen(
                                             authStore = container.authStore,
                                             repository = container.repository,
+                                            updateVm = updateVm,
                                             modifier = Modifier.padding(padding),
                                         )
                                     }
@@ -370,6 +379,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 }
+                UpdateDialogHost(updateVm)
             }
         }
     }

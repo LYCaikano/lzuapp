@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 查寝签到拍照：TakePicture 写入应用缓存目录；仅授权 sign/ 子目录（DormScreen 拍照缓存固定在此） -->
+<!-- 仅授权应用缓存目录中指定子目录：sign/（查寝拍照）与 updates/（应用内更新 APK） -->
 <paths>
     <cache-path name="sign" path="sign/" />
+    <cache-path name="updates" path="updates/" />
 </paths>

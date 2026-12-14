@@ -90,6 +90,33 @@ class RetryHelperAndSecurityTest {
     }
 
     @Test
+    fun executeWithRetryReturnsFailureWhenOnAuthErrorThrowsAndPropagatesCancellation() = runTest {
+        val failedRefresh = executeWithRetry<String>(
+            retryOnNetwork = false,
+            isAuthError = { it is ApiException },
+            onAuthError = { throw IOException("refresh-offline") },
+        ) {
+            throw ApiException("10004: expired")
+        }
+        assertTrue(failedRefresh.isFailure)
+        assertTrue(failedRefresh.exceptionOrNull() is IOException)
+        assertEquals("refresh-offline", failedRefresh.exceptionOrNull()?.message)
+
+        var refreshCancelled = false
+        try {
+            executeWithRetry<String>(
+                isAuthError = { it is ApiException },
+                onAuthError = { throw CancellationException("refresh-cancelled") },
+            ) {
+                throw ApiException("10004: expired")
+            }
+        } catch (_: CancellationException) {
+            refreshCancelled = true
+        }
+        assertTrue(refreshCancelled)
+    }
+
+    @Test
     fun coremailSendMailAndMoveToTrashSafelyEscapeJsonAndEncodeQuery() = runTest {
         MockWebServer().use { server ->
             server.start()

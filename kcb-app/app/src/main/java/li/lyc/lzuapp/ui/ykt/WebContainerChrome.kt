@@ -18,7 +18,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.runBlocking
 import li.lyc.lzuapp.BuildConfig
 import li.lyc.lzuapp.KcbApplication
@@ -43,11 +42,13 @@ internal data class WebChromeViews(
 
 /** 从 AuthStore 读取当前主题设置并解析为 ARGB 配色，保证独立 Activity 与 Compose 主题观感统一。 */
 internal fun ComponentActivity.resolveWebChromePalette(): WebChromePalette {
-    val authState = runBlocking {
-        (application as KcbApplication).container.authStore.current()
-    }
-    val mode = ThemeMode.fromStorage(authState.themeMode)
-    val color = ThemeColor.fromStorage(authState.themeColor)
+    val authState = runCatching {
+        runBlocking {
+            (application as KcbApplication).container.authStore.current()
+        }
+    }.getOrNull()
+    val mode = ThemeMode.fromStorage(authState?.themeMode)
+    val color = ThemeColor.fromStorage(authState?.themeColor)
     val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
         Configuration.UI_MODE_NIGHT_YES
     val dark = resolveDarkTheme(mode, systemDark)
@@ -67,11 +68,14 @@ internal fun Context.dpToPx(dp: Int): Int = TypedValue.applyDimension(
 ).toInt()
 
 /**
- * 构建纯 View WebView Activity 的通用外壳（顶栏返回 + 标题 + WebView 容器 + edge-to-edge Insets）。
+ * 构建并挂载纯 View WebView Activity 的通用外壳（顶栏返回 + 标题 + WebView 容器 + 业务覆盖层）。
+ * 必须先调用 [ComponentActivity.setContentView] 安装 DecorView 后再配置 WindowInsetsController，
+ * 否则在 Android 15 (API 35+) 上 window.insetsController 为 null 会触发 NullPointerException。
  */
-internal fun ComponentActivity.createWebChromeViews(
+internal fun ComponentActivity.installWebChromeContent(
     titleText: String,
     palette: WebChromePalette,
+    addOverlays: (root: FrameLayout) -> Unit = {},
 ): WebChromeViews {
     val root = FrameLayout(this).apply { setBackgroundColor(palette.background) }
     val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -109,9 +113,12 @@ internal fun ComponentActivity.createWebChromeViews(
     }
     column.addView(webContainer)
     root.addView(column)
+    addOverlays(root)
+
+    setContentView(root)
 
     WindowCompat.setDecorFitsSystemWindows(window, false)
-    WindowInsetsControllerCompat(window, root).apply {
+    WindowCompat.getInsetsController(window, window.decorView).apply {
         isAppearanceLightStatusBars = !palette.dark
         isAppearanceLightNavigationBars = !palette.dark
     }
@@ -126,6 +133,7 @@ internal fun ComponentActivity.createWebChromeViews(
         v.setPadding(0, 0, 0, bars.bottom)
         insets
     }
+    ViewCompat.requestApplyInsets(root)
     return WebChromeViews(root = root, webContainer = webContainer)
 }
 
@@ -139,20 +147,25 @@ internal fun destroyWebViewSafely(webView: WebView?) {
 }
 
 private val BLOCKED_EXTERNAL_SCHEMES = setOf("file", "content", "javascript", "data", "about", "blob")
+private val PAYMENT_SCHEMES = setOf("weixin", "alipays")
 
 /**
  * 从 WebView 安全唤起外部协议（支付 App、拨号等）：
- * 拦截高危本地/脚本协议，为 ACTION_VIEW 附加 CATEGORY_BROWSABLE 防止唤起非公开内部组件。
+ * 拦截高危本地/脚本协议，为 ACTION_VIEW 附加 CATEGORY_BROWSABLE 防止唤起非公开内部组件；
+ * 微信/支付宝协议在部分 ROM/双开环境下若 BROWSABLE 无法解析，回退标准 ACTION_VIEW。
  */
 internal fun Context.openExternalUriSafely(uri: Uri): Boolean {
     val scheme = uri.scheme?.lowercase() ?: return false
     if (scheme in BLOCKED_EXTERNAL_SCHEMES) return false
-    val intent = if (scheme == "tel") {
-        Intent(Intent.ACTION_DIAL, uri)
-    } else {
-        Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+    if (scheme == "tel") {
+        return runCatching { startActivity(Intent(Intent.ACTION_DIAL, uri)) }.isSuccess
     }
-    return runCatching { startActivity(intent) }.isSuccess
+    val browsable = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+    if (runCatching { startActivity(browsable) }.isSuccess) return true
+    if (scheme in PAYMENT_SCHEMES) {
+        return runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }.isSuccess
+    }
+    return false
 }
 
 /** 日志脱敏：仅保留 scheme://host[:port]/path，剥离 query、fragment 及 userinfo 中的敏感参数。 */

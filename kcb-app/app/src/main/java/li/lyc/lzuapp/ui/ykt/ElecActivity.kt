@@ -178,9 +178,6 @@ class ElecActivity : ComponentActivity() {
     }
 
     private fun buildContent() {
-        val chrome = createWebChromeViews("宿舍电费", palette)
-        webContainer = chrome.webContainer
-
         // 加载中覆盖层
         loadingView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -200,19 +197,21 @@ class ElecActivity : ComponentActivity() {
                 ).apply { topMargin = dpToPx(8) },
             )
         }
-        chrome.root.addView(loadingView, FrameLayout.LayoutParams(-1, -1))
 
         // 致命错误覆盖层（登录态失效等）
         errorText = TextView(this)
         errorView = makeErrorOverlay(errorText) { vm.retry() }
-        chrome.root.addView(errorView, FrameLayout.LayoutParams(-1, -1))
 
         // 页内错误覆盖层（主框架加载失败；WebView 保留在背景）
         pageErrorText = TextView(this)
         pageErrorView = makeErrorOverlay(pageErrorText) { vm.retry() }
-        chrome.root.addView(pageErrorView, FrameLayout.LayoutParams(-1, -1))
 
-        setContentView(chrome.root)
+        val chrome = installWebChromeContent("宿舍电费", palette) { root ->
+            root.addView(loadingView, FrameLayout.LayoutParams(-1, -1))
+            root.addView(errorView, FrameLayout.LayoutParams(-1, -1))
+            root.addView(pageErrorView, FrameLayout.LayoutParams(-1, -1))
+        }
+        webContainer = chrome.webContainer
 
         loadingView.visibility = View.VISIBLE
         errorView.visibility = View.GONE

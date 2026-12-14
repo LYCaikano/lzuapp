@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -75,6 +76,7 @@ import li.lyc.lzuapp.data.AuthStore
 import li.lyc.lzuapp.data.repo.CourseRepository
 import li.lyc.lzuapp.data.repo.LoginResult
 import li.lyc.lzuapp.data.repo.SyncResult
+import li.lyc.lzuapp.data.repo.UpdateRepository
 import li.lyc.lzuapp.net.DebugTls
 import li.lyc.lzuapp.theme.ThemeColor
 import li.lyc.lzuapp.theme.ThemeMode
@@ -83,6 +85,7 @@ import li.lyc.lzuapp.ui.common.AppSurfaceCard
 import li.lyc.lzuapp.ui.common.MadeByLyc
 import li.lyc.lzuapp.ui.common.PasswordTextField
 import li.lyc.lzuapp.ui.login.AgreementDialog
+import li.lyc.lzuapp.ui.update.UpdateViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -99,6 +102,7 @@ private enum class ProfilePage(val title: String) {
     ACCOUNT("我的"),
     PERSONALIZATION("个性化"),
     APP_MANAGEMENT("应用管理"),
+    UPDATE("应用更新"),
     OTHER("其他设置"),
     DEBUG("调试设置"),
     REAUTHENTICATION("重新认证"),
@@ -110,6 +114,7 @@ fun ProfileScreen(
     authStore: AuthStore,
     repository: CourseRepository,
     modifier: Modifier = Modifier,
+    updateVm: UpdateViewModel? = null,
 ) {
     val auth by authStore.state.collectAsStateWithLifecycle(initialValue = null)
     var page by remember { mutableStateOf(ProfilePage.HOME) }
@@ -122,6 +127,17 @@ fun ProfileScreen(
     var refreshError by remember { mutableStateOf<String?>(null) }
     var amapApiKeyInput by remember { mutableStateOf("") }
     var amapKeyMessage by remember { mutableStateOf("") }
+    var githubProxyInput by remember { mutableStateOf("") }
+    var githubProxyLoaded by remember { mutableStateOf(false) }
+    var githubProxyMessage by remember { mutableStateOf("") }
+    var githubProxyError by remember { mutableStateOf("") }
+    LaunchedEffect(auth?.githubProxyUrl) {
+        val saved = auth?.githubProxyUrl ?: return@LaunchedEffect
+        if (!githubProxyLoaded) {
+            githubProxyLoaded = true
+            githubProxyInput = saved
+        }
+    }
     var reauthUsername by remember { mutableStateOf("") }
     var reauthPassword by remember { mutableStateOf("") }
     var reauthCaptcha by remember { mutableStateOf("") }
@@ -249,6 +265,14 @@ fun ProfileScreen(
                     title = "应用管理",
                     subtitle = "显示或隐藏应用入口",
                     onClick = { page = ProfilePage.APP_MANAGEMENT },
+                )
+                SettingsEntryCard(
+                    icon = Icons.Default.SystemUpdate,
+                    title = "应用更新",
+                    subtitle = "v${BuildConfig.VERSION_NAME} · ${
+                        if (auth?.autoCheckUpdate != false) "自动检查已开启" else "自动检查已关闭"
+                    }",
+                    onClick = { page = ProfilePage.UPDATE },
                 )
                 SettingsEntryCard(
                     icon = Icons.Default.Tune,
@@ -435,6 +459,265 @@ fun ProfileScreen(
                                 ) {
                                     Text(color.label)
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ProfilePage.UPDATE -> SettingsContent(padding) {
+                val updateState = updateVm?.uiState?.collectAsStateWithLifecycle()?.value
+                val proxyEnabled = auth?.githubProxyEnabled == true
+                val savedProxy = auth?.githubProxyUrl.orEmpty()
+                AppSurfaceCard {
+                    Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
+                        Text("版本与更新源", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                        Spacer(Modifier.height(8.dp))
+                        InfoRow("当前版本", "v${BuildConfig.VERSION_NAME}")
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("自动检查更新", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "启动时默认检查 LZU 镜像源最新正式版（开启 Beta 时走 GitHub）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = auth?.autoCheckUpdate ?: true,
+                                enabled = auth != null,
+                                onCheckedChange = { enabled ->
+                                    scope.launch { authStore.setAutoCheckUpdate(enabled) }
+                                },
+                                modifier = Modifier.semantics {
+                                    contentDescription = "自动检查更新"
+                                },
+                            )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("使用 LZU 镜像源", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "手动检查更新使用兰州大学镜像站（仅含最新正式版，与 Beta 互斥）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = auth?.useLzuMirror == true,
+                                enabled = auth != null,
+                                onCheckedChange = { enabled ->
+                                    updateVm?.clearManualStatus()
+                                    scope.launch { authStore.setUseLzuMirror(enabled) }
+                                },
+                                modifier = Modifier.semantics {
+                                    contentDescription = "使用 LZU 镜像源"
+                                },
+                            )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("检查 Beta 版更新", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "同时检查 GitHub 预发布（Beta）版本（与 LZU 镜像源互斥）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = auth?.checkBetaUpdate == true,
+                                enabled = auth != null,
+                                onCheckedChange = { enabled ->
+                                    updateVm?.clearManualStatus()
+                                    scope.launch { authStore.setCheckBetaUpdate(enabled) }
+                                },
+                                modifier = Modifier.semantics {
+                                    contentDescription = "检查 Beta 版更新"
+                                },
+                            )
+                        }
+                        if (!auth?.ignoredUpdateVersion.isNullOrBlank()) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "已忽略版本：v${auth?.ignoredUpdateVersion}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { scope.launch { authStore.setIgnoredUpdateVersion("") } },
+                                    contentPadding = PaddingValues(horizontal = 6.dp),
+                                ) {
+                                    Text("恢复提示", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                        val currentAuth = auth
+                        if (updateVm != null && currentAuth != null) {
+                            Spacer(Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    val effectiveAuth = if (proxyEnabled && !currentAuth.useLzuMirror &&
+                                        githubProxyInput.isNotBlank() && githubProxyInput != savedProxy
+                                    ) {
+                                        val normalized = UpdateRepository.normalizeProxyPrefix(githubProxyInput)
+                                        if (normalized == null) {
+                                            githubProxyError = "请输入有效的 https:// 代理地址"
+                                            githubProxyMessage = ""
+                                            return@OutlinedButton
+                                        }
+                                        githubProxyInput = normalized
+                                        githubProxyError = ""
+                                        githubProxyMessage = "已保存：$normalized"
+                                        scope.launch { authStore.saveGithubProxyUrl(normalized) }
+                                        currentAuth.copy(githubProxyUrl = normalized)
+                                    } else {
+                                        currentAuth
+                                    }
+                                    updateVm.checkManually(effectiveAuth)
+                                },
+                                enabled = updateState?.checking != true,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                if (updateState?.checking == true) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("正在检查更新…")
+                                } else {
+                                    Text("立即检查更新")
+                                }
+                            }
+                            updateState?.manualStatusMessage?.let { msg ->
+                                Text(
+                                    msg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (updateState.manualStatusError) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(top = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                AppSurfaceCard {
+                    Column(Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("GitHub 代理", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "开启后加速 GitHub 源安装包下载（不影响 LZU 镜像源）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = proxyEnabled,
+                                enabled = auth != null,
+                                onCheckedChange = { enabled ->
+                                    githubProxyError = ""
+                                    githubProxyMessage = ""
+                                    updateVm?.clearManualStatus()
+                                    scope.launch { authStore.setGithubProxyEnabled(enabled) }
+                                },
+                                modifier = Modifier.semantics {
+                                    contentDescription = "GitHub 代理"
+                                },
+                            )
+                        }
+                        if (proxyEnabled) {
+                            Spacer(Modifier.height(12.dp))
+                            OutlinedTextField(
+                                value = githubProxyInput,
+                                onValueChange = {
+                                    githubProxyInput = it
+                                    githubProxyError = ""
+                                    githubProxyMessage = ""
+                                },
+                                label = { Text("代理地址（必填）") },
+                                placeholder = {
+                                    Text(
+                                        UpdateRepository.DEFAULT_PROXY_PLACEHOLDER,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                    )
+                                },
+                                singleLine = true,
+                                isError = githubProxyError.isNotEmpty() || savedProxy.isBlank(),
+                                supportingText = {
+                                    when {
+                                        githubProxyError.isNotEmpty() -> Text(githubProxyError)
+                                        savedProxy.isBlank() -> Text("开启后必须填入代理地址并保存，末尾未带 / 将自动补全")
+                                        else -> Text("当前生效：$savedProxy")
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val normalized = UpdateRepository.normalizeProxyPrefix(githubProxyInput)
+                                        if (normalized == null) {
+                                            githubProxyError = "请输入有效的 https:// 代理地址"
+                                            githubProxyMessage = ""
+                                        } else {
+                                            githubProxyInput = normalized
+                                            githubProxyError = ""
+                                            githubProxyMessage = "已保存：$normalized"
+                                            updateVm?.clearManualStatus()
+                                            scope.launch { authStore.saveGithubProxyUrl(normalized) }
+                                        }
+                                    },
+                                    enabled = githubProxyInput.isNotBlank(),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("保存")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        githubProxyInput = ""
+                                        githubProxyError = ""
+                                        githubProxyMessage = ""
+                                        updateVm?.clearManualStatus()
+                                        scope.launch { authStore.saveGithubProxyUrl("") }
+                                    },
+                                    enabled = githubProxyInput.isNotBlank() || savedProxy.isNotBlank(),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("清除")
+                                }
+                            }
+                            if (githubProxyMessage.isNotEmpty()) {
+                                Text(
+                                    githubProxyMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(top = 8.dp),
+                                )
                             }
                         }
                     }

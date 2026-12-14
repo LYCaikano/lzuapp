@@ -37,7 +37,13 @@ internal suspend fun <T> executeWithRetry(
         } catch (e: Throwable) {
             if (!authRetried && isAuthError(e)) {
                 authRetried = true
-                onAuthError(e)
+                try {
+                    onAuthError(e)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (refreshErr: Throwable) {
+                    return Result.failure(refreshErr)
+                }
                 continue
             }
             return Result.failure(e)

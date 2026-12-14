@@ -293,6 +293,13 @@ class AuthStore(private val context: Context) {
         private val KEY_AMAP_API_KEY = stringPreferencesKey("amap_api_key")
         private val KEY_APP_ORDER = stringPreferencesKey("app_order")
         private val KEY_HIDDEN_APPS = stringPreferencesKey("hidden_apps")
+        // 应用更新设置：默认开启启动自动检查更新、默认关闭 Beta 预发布版检查与手动镜像开关
+        private val KEY_AUTO_CHECK_UPDATE = booleanPreferencesKey("auto_check_update")
+        private val KEY_CHECK_BETA_UPDATE = booleanPreferencesKey("check_beta_update")
+        private val KEY_USE_LZU_MIRROR = booleanPreferencesKey("use_lzu_mirror")
+        private val KEY_GITHUB_PROXY_ENABLED = booleanPreferencesKey("github_proxy_enabled")
+        private val KEY_GITHUB_PROXY_URL = stringPreferencesKey("github_proxy_url")
+        private val KEY_IGNORED_UPDATE_VERSION = stringPreferencesKey("ignored_update_version")
         // 信封加密：Keystore KEK 包裹的 256 位随机 DEK
         private val KEY_WRAPPED_DEK = stringPreferencesKey("crypto_wrapped_dek")
 
@@ -371,6 +378,12 @@ class AuthStore(private val context: Context) {
         val amapApiKey: String = "",
         val appOrder: List<String> = emptyList(),
         val hiddenApps: Set<String> = emptySet(),
+        val autoCheckUpdate: Boolean = true,
+        val checkBetaUpdate: Boolean = false,
+        val useLzuMirror: Boolean = false,
+        val githubProxyEnabled: Boolean = false,
+        val githubProxyUrl: String = "",
+        val ignoredUpdateVersion: String = "",
     ) {
         val isLoggedIn: Boolean get() = loginToken.isNotEmpty() && gatewayToken.isNotEmpty()
 
@@ -428,15 +441,34 @@ class AuthStore(private val context: Context) {
             amapApiKey = CryptoBox.dec(p[KEY_AMAP_API_KEY].orEmpty(), dek),
             appOrder = parseCsvList(p[KEY_APP_ORDER]),
             hiddenApps = parseCsvSet(p[KEY_HIDDEN_APPS]),
+            autoCheckUpdate = p[KEY_AUTO_CHECK_UPDATE] ?: true,
+            checkBetaUpdate = p[KEY_CHECK_BETA_UPDATE] ?: false,
+            useLzuMirror = p[KEY_USE_LZU_MIRROR] ?: false,
+            githubProxyEnabled = p[KEY_GITHUB_PROXY_ENABLED] ?: false,
+            githubProxyUrl = p[KEY_GITHUB_PROXY_URL].orEmpty(),
+            ignoredUpdateVersion = p[KEY_IGNORED_UPDATE_VERSION].orEmpty(),
         )
     }.flowOn(Dispatchers.Default) // 解密/映射不占用主线程
 
     /** 在同一事务内获取或初始化信封 DEK，保证密文与 KEY_WRAPPED_DEK 原子落盘。 */
     private fun ensureDek(p: MutablePreferences): SecretKey {
-        CryptoBox.resolveDek(p[KEY_WRAPPED_DEK])?.let { return it }
+        val existingWrapped = p[KEY_WRAPPED_DEK]
+        CryptoBox.resolveDek(existingWrapped)?.let { return it }
+        // 若已有合法包裹 DEK 且库中存在其他 v2 密文，暂时性解包失败绝不能覆盖旧 DEK，否则现有凭据将永久不可读
+        if (CryptoBox.hasValidWrappedDek(existingWrapped) && hasAnyV2Secret(p)) {
+            throw IllegalStateException("敏感信息密钥暂不可用，未覆盖已有凭据")
+        }
         val (wrapped, dek) = CryptoBox.createWrappedDek()
         p[KEY_WRAPPED_DEK] = wrapped
         return dek
+    }
+
+    private fun hasAnyV2Secret(p: Preferences): Boolean {
+        if (ENCRYPTED_KEYS.any { p[it]?.startsWith("v2:") == true }) return true
+        val accounts = p[KEY_NET_ACCOUNTS]?.let { raw ->
+            runCatching { netAccountJson.decodeFromString<List<NetAccountJson>>(raw) }.getOrNull()
+        }
+        return accounts?.any { it.password.startsWith("v2:") } == true
     }
 
     /** 含加解密操作的 DataStore 写入统一在后台线程执行，杜绝 Keystore IPC 阻塞主线程。 */
@@ -589,6 +621,48 @@ class AuthStore(private val context: Context) {
         context.dataStore.edit { p -> p[KEY_THEME_COLOR] = color }
     }
 
+    /** 启动时自动检查更新开关 */
+    suspend fun setAutoCheckUpdate(enabled: Boolean) {
+        context.dataStore.edit { p -> p[KEY_AUTO_CHECK_UPDATE] = enabled }
+    }
+
+    /** 是否同时检查 GitHub 预发布（Beta）版本（与使用 LZU 镜像源互斥） */
+    suspend fun setCheckBetaUpdate(enabled: Boolean) {
+        context.dataStore.edit { p ->
+            p[KEY_CHECK_BETA_UPDATE] = enabled
+            if (enabled) p[KEY_USE_LZU_MIRROR] = false
+        }
+    }
+
+    /** 手动检查更新是否使用 LZU 镜像源（仅含最新正式版，与检查 Beta 版更新互斥） */
+    suspend fun setUseLzuMirror(enabled: Boolean) {
+        context.dataStore.edit { p ->
+            p[KEY_USE_LZU_MIRROR] = enabled
+            if (enabled) p[KEY_CHECK_BETA_UPDATE] = false
+        }
+    }
+
+    /** 是否开启 GitHub 下载代理 */
+    suspend fun setGithubProxyEnabled(enabled: Boolean) {
+        context.dataStore.edit { p -> p[KEY_GITHUB_PROXY_ENABLED] = enabled }
+    }
+
+    /** 保存已规范化的 GitHub 代理前缀（空串表示清除） */
+    suspend fun saveGithubProxyUrl(url: String) {
+        context.dataStore.edit { p ->
+            if (url.isBlank()) p.remove(KEY_GITHUB_PROXY_URL)
+            else p[KEY_GITHUB_PROXY_URL] = url
+        }
+    }
+
+    /** 记录自动检查中用户选择“忽略此版本”的版本号（下个版本出现前不再提示） */
+    suspend fun setIgnoredUpdateVersion(version: String) {
+        context.dataStore.edit { p ->
+            if (version.isBlank()) p.remove(KEY_IGNORED_UPDATE_VERSION)
+            else p[KEY_IGNORED_UPDATE_VERSION] = version
+        }
+    }
+
     suspend fun current(): AuthState = state.first()
 
     suspend fun saveCredentials(username: String, password: String, deviceId: String) {
@@ -662,27 +736,33 @@ class AuthStore(private val context: Context) {
 
     /** 历史明文与 v1: 逐字段 Keystore 密文一次性升级为 v2: 信封密文（后台线程执行，已升级时直接跳过）。 */
     suspend fun migrateEncryption() = withContext(Dispatchers.Default) {
-        val snapshot = context.dataStore.data.first()
-        if (!needsMigration(snapshot)) return@withContext
-        context.dataStore.edit { p ->
-            if (!needsMigration(p)) return@edit
-            val dek = ensureDek(p)
-            ENCRYPTED_KEYS.forEach { k ->
-                val v = p[k]
-                if (!v.isNullOrEmpty()) {
-                    val migrated = CryptoBox.migrate(v, dek)
-                    if (migrated != v) p[k] = migrated
+        try {
+            val snapshot = context.dataStore.data.first()
+            if (!needsMigration(snapshot)) return@withContext
+            context.dataStore.edit { p ->
+                if (!needsMigration(p)) return@edit
+                val dek = ensureDek(p)
+                ENCRYPTED_KEYS.forEach { k ->
+                    val v = p[k]
+                    if (!v.isNullOrEmpty()) {
+                        val migrated = CryptoBox.migrate(v, dek)
+                        if (migrated != v) p[k] = migrated
+                    }
+                }
+                val accounts = p[KEY_NET_ACCOUNTS]?.let { raw ->
+                    runCatching { netAccountJson.decodeFromString<List<NetAccountJson>>(raw) }.getOrNull()
+                }
+                if (accounts != null) {
+                    val migrated = accounts.map { it.copy(password = CryptoBox.migrate(it.password, dek)) }
+                    if (migrated != accounts) {
+                        p[KEY_NET_ACCOUNTS] = netAccountJson.encodeToString(migrated)
+                    }
                 }
             }
-            val accounts = p[KEY_NET_ACCOUNTS]?.let { raw ->
-                runCatching { netAccountJson.decodeFromString<List<NetAccountJson>>(raw) }.getOrNull()
-            }
-            if (accounts != null) {
-                val migrated = accounts.map { it.copy(password = CryptoBox.migrate(it.password, dek)) }
-                if (migrated != accounts) {
-                    p[KEY_NET_ACCOUNTS] = netAccountJson.encodeToString(migrated)
-                }
-            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.e("AuthStore", "migrateEncryption failed, will retry next launch", e)
         }
     }
 

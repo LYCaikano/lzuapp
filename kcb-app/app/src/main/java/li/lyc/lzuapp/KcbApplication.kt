@@ -26,6 +26,7 @@ import li.lyc.lzuapp.data.repo.FdmRepository
 import li.lyc.lzuapp.data.repo.GradeRepository
 import li.lyc.lzuapp.data.repo.MailRepository
 import li.lyc.lzuapp.data.repo.NetRepository
+import li.lyc.lzuapp.data.repo.UpdateRepository
 import li.lyc.lzuapp.data.repo.YktRepository
 import li.lyc.lzuapp.net.DebugTls
 import li.lyc.lzuapp.net.DebugWebViewClient
@@ -170,4 +171,6 @@ class AppContainer(context: Context) {
     private val coremailApi: CoremailApi by lazy { CoremailApi(baseHttpClient) }
     private val mailRepositoryDelegate = lazy { MailRepository(api, repository, coremailApi) }
     val mailRepository: MailRepository by mailRepositoryDelegate
+
+    val updateRepository: UpdateRepository by lazy { UpdateRepository(appContext, baseHttpClient) }
 }
