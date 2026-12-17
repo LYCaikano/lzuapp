@@ -358,7 +358,11 @@ fun DormScreen(
         if (showMap) {
             BackHandler { showMap = false }
             MapPickerPage(
-                state = state,
+                fenceList = state.signDetail?.fences.orEmpty(),
+                pickedLng = state.pickedLng,
+                pickedLat = state.pickedLat,
+                deviceLng = state.deviceLng,
+                deviceLat = state.deviceLat,
                 accentColor = MaterialTheme.colorScheme.primary.toArgb(),
                 onConfirm = { lng, lat ->
                     vm.setPickedPoint(lng, lat)
@@ -846,7 +850,7 @@ private fun SignCard(
 
 /** 照片库缩略图：圆角小图 + 右上角删除角标（缩略图 IO 线程解码） */
 @Composable
-private fun LibraryThumb(file: File, onRemove: () -> Unit) {
+internal fun LibraryThumb(file: File, onRemove: () -> Unit) {
     val bmp by produceState<Bitmap?>(null, file) {
         value = withContext(Dispatchers.IO) { PhotoCodec.decodeThumbnail(file) }
     }
@@ -888,7 +892,7 @@ private fun LibraryThumb(file: File, onRemove: () -> Unit) {
 
 /** 「获取当前位置」按钮：定位中显示小 spinner；不可签时禁用 */
 @Composable
-private fun LocateButton(
+internal fun LocateButton(
     locating: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -921,7 +925,7 @@ private fun LocateButton(
 
 /** 不可签灰色蒙板：半透明遮盖 + 居中白色文案，空 clickable 拦截下层点击（圆角跟随外层 clip） */
 @Composable
-private fun LockedMask(text: String) {
+internal fun LockedMask(text: String) {
     Box(
         Modifier
             .fillMaxSize()
@@ -939,7 +943,7 @@ private fun LockedMask(text: String) {
  * 防死循环），仍失败显示可点击的「照片加载失败，点击重试」。
  */
 @Composable
-private fun SignPhotoImage(url: String, onRefreshUrl: () -> Unit) {
+internal fun SignPhotoImage(url: String, onRefreshUrl: () -> Unit) {
     val context = LocalContext.current
     val httpClient = remember(context) {
         (context.applicationContext as KcbApplication).container.imageClient
@@ -1179,7 +1183,7 @@ private fun StatusChip(task: FdmTask) {
 }
 
 /** DormLoc 日志：logcat + fdm_debug.log 双写；仅 debug 包启用 */
-private fun locLog(context: Context, msg: String) {
+internal fun locLog(context: Context, msg: String) {
     if (!BuildConfig.DEBUG) return
     Log.d("DormLoc", msg)
     runCatching {
@@ -1198,7 +1202,7 @@ private fun locLog(context: Context, msg: String) {
  * 调用前需已授予定位权限。
  */
 @SuppressLint("MissingPermission")
-private suspend fun fetchLocation(context: Context): Location? {
+internal suspend fun fetchLocation(context: Context): Location? {
     val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
     fun lastKnown(maxAgeMs: Long): Location? {
         val now = System.currentTimeMillis()
@@ -1259,7 +1263,7 @@ private suspend fun fetchLocation(context: Context): Location? {
  * 返回 WGS-84 的 Location（高德原生 GCJ-02，已归一化）；失败/超时返回 null。
  */
 @SuppressLint("MissingPermission")
-private suspend fun amapLocate(context: Context): Location? = withTimeoutOrNull(12_000) {
+internal suspend fun amapLocate(context: Context): Location? = withTimeoutOrNull(12_000) {
     val customKey = runCatching {
         (context.applicationContext as KcbApplication).container.authStore.current().amapApiKey
     }.getOrDefault("")

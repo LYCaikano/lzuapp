@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.RateReview
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
@@ -81,6 +82,7 @@ import li.lyc.lzuapp.util.viewModelFactory
 fun AppsScreen(
     authStore: AuthStore,
     onOpenDorm: () -> Unit,
+    onOpenSign: () -> Unit,
     onOpenNet: () -> Unit,
     onOpenGrade: () -> Unit,
     onOpenMail: () -> Unit,
@@ -244,6 +246,7 @@ fun AppsScreen(
                     val onOpen = when (entry.id) {
                         "eval" -> onOpenEval
                         "dorm" -> onOpenDorm
+                        "sign" -> onOpenSign
                         "net" -> onOpenNet
                         "grade" -> onOpenGrade
                         "elec" -> onOpenElec
@@ -482,6 +485,7 @@ private data class AppPresentation(val icon: ImageVector, val subtitle: String)
 private fun appPresentation(id: String) = when (id) {
     "eval" -> AppPresentation(Icons.Default.RateReview, "期中/期末评教 · 课程评价")
     "dorm" -> AppPresentation(Icons.Default.Bedtime, "晚点名签到 · 签到记录")
+    "sign" -> AppPresentation(Icons.Default.TaskAlt, "日常签到 · 定位/拍照/附加项")
     "net" -> AppPresentation(Icons.Default.Wifi, "自动登录 · 在线设备管理")
     "grade" -> AppPresentation(Icons.Default.School, "各科成绩 · 学分绩点")
     "elec" -> AppPresentation(Icons.Default.Bolt, "剩余电量查询 · 在线缴费")

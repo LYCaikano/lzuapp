@@ -54,6 +54,8 @@ import li.lyc.lzuapp.ui.login.AGREEMENT_VERSION
 import li.lyc.lzuapp.ui.login.LoginScreen
 import li.lyc.lzuapp.ui.mail.MailScreen
 import li.lyc.lzuapp.ui.net.NetScreen
+import li.lyc.lzuapp.ui.sign.DailySignScreen
+import li.lyc.lzuapp.ui.sign.DailySignViewModel
 import li.lyc.lzuapp.ui.net.NetViewModel
 import li.lyc.lzuapp.ui.profile.ProfileScreen
 import li.lyc.lzuapp.ui.schedule.CourseSyncDialog
@@ -98,11 +100,13 @@ class MainActivity : ComponentActivity() {
                 var showYktRecharge by remember { mutableStateOf(false) }
                 // 「应用」聚合页的子页面（查寝/校园网/成绩/邮箱/评教；宿舍电费是独立 Activity 见 onOpenElec）
                 var showDorm by remember { mutableStateOf(false) }
+                var showSign by remember { mutableStateOf(false) }
                 var showNet by remember { mutableStateOf(false) }
                 var showGrade by remember { mutableStateOf(false) }
                 var showMail by remember { mutableStateOf(false) }
                 var showEval by remember { mutableStateOf(false) }
                 var dormVmActivated by remember { mutableStateOf(false) }
+                var signVmActivated by remember { mutableStateOf(false) }
                 var netVmActivated by remember { mutableStateOf(false) }
                 var netAutoLoginSynced by remember { mutableStateOf(false) }
                 var selectedTab by remember { mutableIntStateOf(0) }
@@ -138,6 +142,20 @@ class MainActivity : ComponentActivity() {
                 if (dormVm != null) {
                     LaunchedEffect(dormVm) {
                         dormVm.events.collect {
+                            withTimeoutOrNull(2_000) { snackbarHostState.showSnackbar(it) }
+                        }
+                    }
+                }
+                val signVm: DailySignViewModel? = if (signVmActivated || showSign) {
+                    viewModel(
+                        factory = remember(container) {
+                            viewModelFactory { DailySignViewModel(container.fdmSignRepository, applicationContext) }
+                        },
+                    )
+                } else null
+                if (signVm != null) {
+                    LaunchedEffect(signVm) {
+                        signVm.events.collect {
                             withTimeoutOrNull(2_000) { snackbarHostState.showSnackbar(it) }
                         }
                     }
@@ -182,8 +200,9 @@ class MainActivity : ComponentActivity() {
                     showYktRecharge = false
                 }
                 // 「应用」子页面返回（查寝/校园网/成绩/邮箱/评教；邮箱与评教内部层级由各自的 BackHandler 优先接管）
-                BackHandler(enabled = showDorm || showNet || showGrade || showMail || showEval) {
+                BackHandler(enabled = showDorm || showSign || showNet || showGrade || showMail || showEval) {
                     showDorm = false
+                    showSign = false
                     showNet = false
                     showGrade = false
                     showMail = false
@@ -220,6 +239,17 @@ class MainActivity : ComponentActivity() {
                                 DormScreen(
                                     vm = checkNotNull(dormVm),
                                     onBack = { showDorm = false },
+                                    modifier = Modifier.navigationBarsPadding(),
+                                )
+                                SnackbarHost(
+                                    snackbarHostState,
+                                    Modifier.align(Alignment.BottomCenter).safeDrawingPadding(),
+                                )
+                            }
+                            showSign -> Box(Modifier.fillMaxSize()) {
+                                DailySignScreen(
+                                    vm = checkNotNull(signVm),
+                                    onBack = { showSign = false },
                                     modifier = Modifier.navigationBarsPadding(),
                                 )
                                 SnackbarHost(
@@ -327,6 +357,10 @@ class MainActivity : ComponentActivity() {
                                             onOpenDorm = {
                                                 dormVmActivated = true
                                                 showDorm = true
+                                            },
+                                            onOpenSign = {
+                                                signVmActivated = true
+                                                showSign = true
                                             },
                                             onOpenNet = {
                                                 netVmActivated = true

@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
@@ -28,7 +29,22 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
- * 辅导猫（fdm.lzu.edu.cn）查寝签到 API 客户端。
+ * 辅导猫（fdm.lzu.edu.cn）应用类型：查寝（attendance）与日常签到（sign）。
+ * 两套应用共用 CAS 认证体系，但入口页与接口前缀不同，各自持有独立 Cookie 罐。
+ */
+enum class FdmApp(val baseUrl: String, val entryUrl: String) {
+    ATTENDANCE(
+        "https://fdm.lzu.edu.cn/wec-counselor-attendance-apps",
+        "https://fdm.lzu.edu.cn/wec-counselor-attendance-apps/student/mobileStudent/index.html",
+    ),
+    SIGN(
+        "https://fdm.lzu.edu.cn/wec-counselor-sign-apps",
+        "https://fdm.lzu.edu.cn/wec-counselor-sign-apps/stu/mobile/index.html",
+    ),
+}
+
+/**
+ * 辅导猫（fdm.lzu.edu.cn）查寝/签到 API 客户端。
  *
  * 会话凭证 = Cookie MOD_AUTH_CAS（进程内存，不持久化；CASTGC 一并入罐用于续期）。
  * 认证链（复用 App 的 login_token/gateway_token）：
@@ -36,11 +52,12 @@ import java.util.concurrent.TimeUnit
  *   -> 网关 getSt(service) 换 ST -> loginSuccess&ticket=ST -> 302 落 MOD_AUTH_CAS。
  * 响应信封 {"code":"0","message":"SUCCESS","datas":{...}}，code 字符串 "0" 为成功。
  */
-class FdmApi(private val baseClient: OkHttpClient = OkHttpClient()) {
+class FdmApi(
+    private val baseClient: OkHttpClient = OkHttpClient(),
+    val app: FdmApp = FdmApp.ATTENDANCE,
+) {
 
     companion object {
-        const val BASE = "https://fdm.lzu.edu.cn/wec-counselor-attendance-apps"
-        const val ENTRY = "$BASE/student/mobileStudent/index.html"
         const val UA = "Mozilla/5.0 (Linux; Android 15; wv) MicroMessenger/8.0.47"
 
         /** 请求体敏感（精确坐标/照片 URL/OSS 凭证）的端点：调试日志不落请求体 */
@@ -131,9 +148,9 @@ class FdmApi(private val baseClient: OkHttpClient = OkHttpClient()) {
         withContext(Dispatchers.IO) {
             jar.clear()
             // 1) 入口页 -> iap/login
-            val (c1, loc1) = getNoRedirect(ENTRY)
+            val (c1, loc1) = getNoRedirect(app.entryUrl)
             if (loc1.isNullOrBlank()) throw FdmException("查寝服务入口异常($c1)")
-            val iapLogin = resolve(ENTRY, loc1)
+            val iapLogin = resolve(app.entryUrl, loc1)
             // 2) iap/login -> sso/login?service=loginSuccess?sessionToken=X
             val (c2, loc2) = getNoRedirect(iapLogin)
             if (loc2.isNullOrBlank()) throw FdmException("查寝认证跳转异常($c2)")
@@ -174,11 +191,17 @@ class FdmApi(private val baseClient: OkHttpClient = OkHttpClient()) {
      */
     private suspend fun api(path: String, body: JsonObject): JsonObject = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url(BASE + path)
+            .url(app.baseUrl + path)
             .post(body.toString().toRequestBody(mediaType))
             .header("User-Agent", UA)
             .header("Content-Type", "application/json;charset=UTF-8")
             .header("X-Requested-With", "XMLHttpRequest")
+            .apply {
+                if (app == FdmApp.SIGN) {
+                    header("extension", "1")
+                    header("sign", "1")
+                }
+            }
             .build()
         sessionClient.newDebugTlsCall(req).execute().use { resp ->
             if (resp.code in 300..399) throw FdmException("登录状态失效", isAuth = true)
@@ -188,7 +211,7 @@ class FdmApi(private val baseClient: OkHttpClient = OkHttpClient()) {
                 ?: throw FdmException("登录状态失效", isAuth = true)
             val code = (obj["code"] as? JsonPrimitive)?.contentOrNull
             val datasKind = obj["datas"]?.javaClass?.simpleName
-            dbg("$path -> code=$code datas=$datasKind len=${text.length}")
+            dbg("${app.name}:$path -> code=$code datas=$datasKind len=${text.length}")
             // 空数据时落原始响应定位（code=0 但 datas 缺失的诡异情况）；
             // 签到/上传类端点请求体含精确经纬度、照片 URL 等，不落盘
             if (code == "0" && obj["datas"] !is JsonObject) {
@@ -217,6 +240,9 @@ class FdmApi(private val baseClient: OkHttpClient = OkHttpClient()) {
                     datas == null || (!datas.containsKey("serverDate") && !datas.containsKey("rows"))
                 path.contains("getSignStatisticsInfoByMonth") ->
                     datas == null || !datas.containsKey("stuInfo")
+                path.contains("queryDailySginTasks") || path.contains("getStuSignInfosInOneDay") ->
+                    datas == null || (!datas.containsKey("dayInMonth") &&
+                        !datas.containsKey("unSignedTasks") && !datas.containsKey("signedTasks"))
                 else -> false
             }
             if (dead) {
@@ -343,4 +369,146 @@ class FdmApi(private val baseClient: OkHttpClient = OkHttpClient()) {
     /** 可查月份列表（轻量只读，登录态真实校验用） */
     suspend fun intervalMonths(): JsonObject =
         api("/student/attendance/getStuIntervalMonths", buildJsonObject {}).datasObj()
+
+    // ---------- 日常签到（wec-counselor-sign-apps） ----------
+
+    /**
+     * 今日日常签到任务。官方前端键名 queryDailySginTasks 实际请求路径为 getStuSignInfosInOneDay；
+     * 旧版另有山名为 queryDailySginTasks 的端点，404 时回退。
+     */
+    suspend fun dailySignTasks(): JsonObject = try {
+        api("/stu/sign/getStuSignInfosInOneDay", buildJsonObject {}).datasObj()
+    } catch (e: FdmException) {
+        if (e.isAuth) throw e
+        dbg("getStuSignInfosInOneDay 失败(${e.message})，尝试 queryDailySginTasks")
+        api("/stu/sign/queryDailySginTasks", buildJsonObject {}).datasObj()
+    }
+
+    /** 日常签到本月按天记录（含今日已签/未签任务） */
+    suspend fun dailySignMonthTasks(month: String): JsonObject =
+        api("/stu/sign/getStuSignInfosByWeekMonth", buildJsonObject {
+            put("statisticYearMonth", month)
+        }).datasObj()
+
+    /** 日常签到风控校验：true = 触发验证，请到企业微信完成 */
+    suspend fun dailySignCheckValidation(): Boolean {
+        val env = api("/stu/sign/checkValidation", buildJsonObject {
+            put("deviceId", "")
+            put("qrUuid", "")
+        })
+        return ((env["datas"] as? JsonObject)?.get("validation") as? JsonPrimitive)?.booleanOrNull == true
+    }
+
+    /** 日常签到任务详情（新版 detailSignInstance，失败回退旧版 detailSignTaskInst） */
+    suspend fun dailySignDetail(signInstanceWid: String, signWid: String): JsonObject {
+        val body = buildJsonObject {
+            put("signInstanceWid", signInstanceWid)
+            put("signWid", signWid)
+        }
+        return try {
+            api("/stu/sign/detailSignInstance", body).datasObj()
+        } catch (e: FdmException) {
+            if (e.isAuth) throw e
+            dbg("detailSignInstance 失败(${e.message})，回退 detailSignTaskInst")
+            api("/stu/sign/detailSignTaskInst", body).datasObj()
+        }
+    }
+
+    /**
+     * 日常签到拍照 OSS 直传：getUploadPolicy -> multipart 直传 host -> previewAttachment 取 URL。
+     * 兼容新版 formData 凭证与旧版扁平凭证（accessid/host/policy/signature）。
+     */
+    suspend fun uploadDailySignPhoto(jpeg: ByteArray): String {
+        val policy = try {
+            api("/stu/obs/getUploadPolicy", buildJsonObject { put("fileType", 1) }).datasObj()
+        } catch (e: FdmException) {
+            if (e.isAuth) throw e
+            dbg("obs/getUploadPolicy 失败(${e.message})，回退旧版 oss/getUploadPolicy")
+            api("/stu/oss/getUploadPolicy", buildJsonObject { put("fileType", 1) }).datasObj()
+        }
+        val host = policy.str("host")
+        val fileName = policy.str("fileName").ifBlank { "photo" }
+        val ossKey = if (fileName.endsWith(".png", ignoreCase = true)) fileName else "$fileName.png"
+        val form = policy["formData"] as? JsonObject
+        if (host.isBlank() || (form == null && policy.str("policy").isBlank() && policy.str("signature").isBlank())) {
+            throw FdmException("获取上传凭证失败")
+        }
+        val multipart = MultipartBody.Builder().setType(MultipartBody.FORM).apply {
+            if (form != null) {
+                form.forEach { (k, v) ->
+                    val raw = (v as? JsonPrimitive)?.contentOrNull.orEmpty()
+                    val value = if (k == "key") {
+                        if (raw.endsWith(".png", ignoreCase = true)) raw else "$raw.png"
+                    } else raw
+                    addFormDataPart(k, value)
+                }
+            } else {
+                addFormDataPart("key", ossKey)
+                policy.str("policy").takeIf { it.isNotBlank() }?.let { addFormDataPart("policy", it) }
+                val accessKeyId = policy.str("accessid").ifBlank { policy.str("accessKeyId") }
+                accessKeyId.takeIf { it.isNotBlank() }?.let { addFormDataPart("OSSAccessKeyId", it) }
+                addFormDataPart("success_action_status", policy.str("success_action_status").ifBlank { "200" })
+                policy.str("signature").takeIf { it.isNotBlank() }?.let { addFormDataPart("signature", it) }
+                policy.str("securityToken").takeIf { it.isNotBlank() }?.let {
+                    addFormDataPart("x-oss-security-token", it)
+                }
+            }
+            addFormDataPart(
+                "file", ossKey.substringAfterLast('/'),
+                jpeg.toRequestBody("image/jpeg".toMediaType()),
+            )
+        }.build()
+        val uploadUrl = if (form == null && !host.endsWith("/")) "$host/" else host
+        val req = Request.Builder().url(uploadUrl).post(multipart).header("User-Agent", UA).build()
+        withContext(Dispatchers.IO) {
+            plainClient.newDebugTlsCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw FdmException("照片上传失败(${resp.code})")
+            }
+        }
+        val env = api("/stu/sign/previewAttachment", buildJsonObject { put("ossKey", ossKey) })
+        val url = when (val d = env["datas"]) {
+            is JsonPrimitive -> d.contentOrNull
+            is JsonObject -> d.str("url")
+            else -> null
+        }
+        return url?.takeIf { it.isNotBlank() } ?: throw FdmException("获取照片地址失败")
+    }
+
+    /**
+     * 提交日常签到。字段对齐官方前端：额外字段任务需带 isNeedExtra + extraFieldItems。
+     */
+    suspend fun submitDailySign(
+        signInstanceWid: String,
+        longitude: Double,
+        latitude: Double,
+        isMalposition: Int,
+        abnormalReason: String,
+        signPhotoUrl: String,
+        position: String,
+        isNeedExtra: Boolean,
+        extraItems: List<Pair<String, String>>,
+    ) {
+        api("/stu/sign/submitSign", buildJsonObject {
+            put("signInstanceWid", signInstanceWid)
+            put("longitude", longitude)
+            put("latitude", latitude)
+            put("isMalposition", isMalposition)
+            put("abnormalReason", abnormalReason)
+            put("signPhotoUrl", signPhotoUrl)
+            put("position", position)
+            put("uaIsCpadaily", true)
+            put("ticket", "")
+            put("isNeedExtra", if (isNeedExtra) 1 else 0)
+            if (isNeedExtra) {
+                put("extraFieldItems", buildJsonArray {
+                    extraItems.forEach { (wid, value) ->
+                        add(buildJsonObject {
+                            put("extraFieldItemWid", wid)
+                            put("extraFieldItemValue", value)
+                        })
+                    }
+                })
+            }
+        })
+    }
 }

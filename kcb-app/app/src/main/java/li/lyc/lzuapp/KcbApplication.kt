@@ -15,6 +15,7 @@ import li.lyc.lzuapp.data.SignPhotoLibrary
 import li.lyc.lzuapp.data.api.CoremailApi
 import li.lyc.lzuapp.data.api.EvalRequestGate
 import li.lyc.lzuapp.data.api.FdmApi
+import li.lyc.lzuapp.data.api.FdmApp
 import li.lyc.lzuapp.data.api.JwqeApi
 import li.lyc.lzuapp.data.api.LzuApi
 import li.lyc.lzuapp.data.api.YktApi
@@ -23,6 +24,7 @@ import li.lyc.lzuapp.data.repo.CourseRepository
 import li.lyc.lzuapp.data.repo.EvalRepository
 import li.lyc.lzuapp.data.repo.EvalSafetyStore
 import li.lyc.lzuapp.data.repo.FdmRepository
+import li.lyc.lzuapp.data.repo.FdmSignRepository
 import li.lyc.lzuapp.data.repo.GradeRepository
 import li.lyc.lzuapp.data.repo.MailRepository
 import li.lyc.lzuapp.data.repo.NetRepository
@@ -114,6 +116,7 @@ class AppContainer(context: Context) {
             // 退出登录时统一清理跨模块内存会话、本地签到照片与 WebView Cookie，防止换号串数据。
             onLogoutCleanup = {
                 if (fdmRepositoryDelegate.isInitialized()) runCatching { fdmRepository.logout() }
+                if (fdmSignRepositoryDelegate.isInitialized()) runCatching { fdmSignRepository.logout() }
                 if (mailRepositoryDelegate.isInitialized()) runCatching { mailRepository.clearSession() }
                 withContext(Dispatchers.IO) {
                     runCatching { SignPhotoLibrary(appContext).clearAll() }
@@ -143,27 +146,32 @@ class AppContainer(context: Context) {
     }
     val evalRepository: EvalRepository by lazy { EvalRepository(authStore, api, jwqeApi, repository, evalSafety) }
 
-    val fdmApi: FdmApi by lazy {
-        FdmApi(baseHttpClient).apply {
-            // fdm 调试日志落盘（>64KB 自动截断）；仅 debug 包启用，release 下 sink 保持 null
-            if (BuildConfig.DEBUG) {
-                val logLock = Any()
-                debugSink = { msg ->
-                    synchronized(logLock) {
-                        runCatching {
-                            val f = File(appContext.filesDir, "fdm_debug.log")
-                            if (f.length() > 64 * 1024) f.writeText("")
-                            f.appendText(
-                                "${SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())} $msg\n",
-                            )
-                        }
+    private fun configureFdmDebug(api: FdmApi): FdmApi = api.apply {
+        // fdm 调试日志落盘（>64KB 自动截断）；仅 debug 包启用，release 下 sink 保持 null
+        if (BuildConfig.DEBUG) {
+            val logLock = Any()
+            debugSink = { msg ->
+                synchronized(logLock) {
+                    runCatching {
+                        val f = File(appContext.filesDir, "fdm_debug.log")
+                        if (f.length() > 64 * 1024) f.writeText("")
+                        f.appendText(
+                            "${SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())} $msg\n",
+                        )
                     }
                 }
             }
         }
     }
+    val fdmApi: FdmApi by lazy { configureFdmDebug(FdmApi(baseHttpClient, FdmApp.ATTENDANCE)) }
     private val fdmRepositoryDelegate = lazy { FdmRepository(authStore, api, fdmApi, repository) }
     val fdmRepository: FdmRepository by fdmRepositoryDelegate
+
+    val fdmSignApi: FdmApi by lazy { configureFdmDebug(FdmApi(baseHttpClient, FdmApp.SIGN)) }
+    private val fdmSignRepositoryDelegate = lazy {
+        FdmSignRepository(authStore, api, fdmSignApi, repository)
+    }
+    val fdmSignRepository: FdmSignRepository by fdmSignRepositoryDelegate
 
     val netRepository: NetRepository by lazy { NetRepository(appContext, authStore) }
     val gradeRepository: GradeRepository by lazy { GradeRepository(api, repository) }

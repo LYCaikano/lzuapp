@@ -6,6 +6,7 @@ object AppCatalog {
     val entries: List<AppCatalogEntry> = listOf(
         AppCatalogEntry("eval", "学生评教"),
         AppCatalogEntry("dorm", "查寝"),
+        AppCatalogEntry("sign", "日常签到"),
         AppCatalogEntry("net", "校园网"),
         AppCatalogEntry("grade", "成绩查询"),
         AppCatalogEntry("elec", "宿舍电费"),

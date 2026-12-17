@@ -43,6 +43,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import li.lyc.lzuapp.KcbApplication
+import li.lyc.lzuapp.data.repo.FdmFence
 import li.lyc.lzuapp.data.repo.FdmRepository
 import li.lyc.lzuapp.util.GeoTransform
 import org.osmdroid.events.MapListener
@@ -214,34 +215,33 @@ fun FenceMapPreview(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MapPickerPage(
-    state: DormUiState,
+    fenceList: List<FdmFence>,
+    pickedLng: Double?,
+    pickedLat: Double?,
+    deviceLng: Double?,
+    deviceLat: Double?,
     accentColor: Int,
     onConfirm: (lng: Double, lat: Double) -> Unit,
     onLocateMe: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val detail = state.signDetail
     // 围栏 BD-09 -> GCJ-02（显示坐标系）
-    val fences = remember(detail) {
-        detail?.fences?.map {
+    val fences = remember(fenceList) {
+        fenceList.map {
             val gcj = GeoTransform.bd09ToGcj02(it.longitude, it.latitude)
             FenceGcj(gcj[0], gcj[1], it.radius, it.address)
-        }.orEmpty()
+        }
     }
     // 设备 GPS WGS-84 -> GCJ-02
-    val deviceGcj = remember(state.deviceLng, state.deviceLat) {
-        val lng = state.deviceLng
-        val lat = state.deviceLat
-        if (lng != null && lat != null) {
-            val g = GeoTransform.wgs84ToGcj02(lng, lat)
+    val deviceGcj = remember(deviceLng, deviceLat) {
+        if (deviceLng != null && deviceLat != null) {
+            val g = GeoTransform.wgs84ToGcj02(deviceLng, deviceLat)
             GeoPoint(g[1], g[0])
         } else null
     }
     // 生效点（选点优先，否则设备位置）：覆盖层红点画的是它，与打卡卡片预览一致
-    val effectiveGcj = remember(state.pickedLng, state.pickedLat, deviceGcj) {
-        val pl = state.pickedLng
-        val pt = state.pickedLat
-        if (pl != null && pt != null) GeoPoint(pt, pl) else deviceGcj
+    val effectiveGcj = remember(pickedLng, pickedLat, deviceGcj) {
+        if (pickedLng != null && pickedLat != null) GeoPoint(pickedLat, pickedLng) else deviceGcj
     }
     // 初始中心：已选点 > 设备位置 > 围栏 > 兰州（兜底）。
     // 设备位置优先于围栏：用户定位过就认为那是 TA 当前真实位置，选点从它开始微调
@@ -278,14 +278,14 @@ fun MapPickerPage(
     }
     // 无选点且无围栏时，设备位置就绪后移到设备位置（进页面时刚授予权限的场景）
     LaunchedEffect(deviceGcj) {
-        if (deviceGcj != null && state.pickedLng == null && fences.isEmpty()) {
+        if (deviceGcj != null && pickedLng == null && fences.isEmpty()) {
             mapView.controller.animateTo(deviceGcj)
         }
     }
     // 无选点且无设备位置时，围栏晚到（signDetail 异步加载）也要把视角移到首个围栏，
     // 否则只画了覆盖层而视角停在兰州城关兜底点
     LaunchedEffect(fences) {
-        if (fences.isNotEmpty() && state.pickedLng == null && deviceGcj == null) {
+        if (fences.isNotEmpty() && pickedLng == null && deviceGcj == null) {
             mapView.controller.animateTo(GeoPoint(fences[0].lat, fences[0].lng))
         }
     }
@@ -293,7 +293,7 @@ fun MapPickerPage(
     // 底部选点地址：在哪个围栏内显示围栏地址，否则显示坐标（GCJ 转 BD 与围栏比较）
     val centerText = centerPoint?.let { p ->
         val bd = GeoTransform.gcj02ToBd09(p.longitude, p.latitude)
-        detail?.fences?.firstOrNull {
+        fenceList.firstOrNull {
             FdmRepository.distanceMeters(bd[0], bd[1], it.longitude, it.latitude) <= it.radius
         }?.address ?: "%.5f, %.5f".format(p.latitude, p.longitude)
     } ?: "拖动地图选择地点"
