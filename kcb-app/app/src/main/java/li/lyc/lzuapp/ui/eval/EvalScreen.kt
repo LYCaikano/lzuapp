@@ -32,6 +32,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,6 +61,8 @@ import li.lyc.lzuapp.data.api.model.EvalCourse
 import li.lyc.lzuapp.data.api.model.EvalQuestion
 import li.lyc.lzuapp.data.api.model.EvalTask
 import li.lyc.lzuapp.data.repo.EvalRepository
+import li.lyc.lzuapp.data.repo.courseUnlocked
+import li.lyc.lzuapp.data.repo.requiresCourseEval
 import li.lyc.lzuapp.theme.AppSemanticColors
 import li.lyc.lzuapp.ui.common.EmptyStateBox
 import li.lyc.lzuapp.ui.common.ErrorStateBox
@@ -139,7 +142,7 @@ fun EvalScreen(
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             Column(Modifier.fillMaxSize()) {
-                if (state.page == EvalPage.TASKS || state.page == EvalPage.COURSES) {
+                if (state.page == EvalPage.COURSES || state.page == EvalPage.TEACHERS) {
                     BatchBar(state, vm)
                 }
                 Box(Modifier.weight(1f)) {
@@ -154,10 +157,92 @@ fun EvalScreen(
         }
     }
 
-    if (state.showBatchConfirm) {
+    if (state.batch.running) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(if (state.batch.stopping) "正在停止…" else "正在自动评教…")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val total = state.batchTotalEstimate
+                    if (total > 0 && !state.batchUnknownTeachers) {
+                        val fraction = (state.batch.submitted.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (total > 0) {
+                        Text(
+                            "进度：已提交 ${state.batch.submitted} / $total${if (state.batchUnknownTeachers) "+" else ""} 项",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    } else {
+                        Text(
+                            "已提交 ${state.batch.submitted} 项",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    Text(
+                        state.batch.current.ifBlank { "正在准备评价列表…" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        "跳过已评 ${state.batch.skipped} 项 · 保护 ${state.batch.protected} 项",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = vm::stopBatch, enabled = !state.batch.stopping) {
+                    Text("停止后续评价")
+                }
+            },
+        )
+    } else if (state.showBatchResult && state.batch.result != null) {
+        val resultText = state.batch.result.orEmpty()
+        val resultTitle = when {
+            resultText.startsWith("全部完成") -> "批量评教已完成"
+            resultText.startsWith("已停止") -> "已停止批量评教"
+            else -> "批量评教已暂停"
+        }
+        AlertDialog(
+            onDismissRequest = vm::dismissBatchResult,
+            title = { Text(resultTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(resultText)
+                    if (state.batch.current.isNotBlank()) {
+                        Text(
+                            "最后处理：${state.batch.current}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        "已提交 ${state.batch.submitted} 项 · 跳过已评 ${state.batch.skipped} 项 · 保护 ${state.batch.protected} 项",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = vm::dismissBatchResult) { Text("知道了") }
+            },
+        )
+    } else if (state.showBatchConfirm) {
+        val isTeacherScope = state.page == EvalPage.TEACHERS
         AlertDialog(
             onDismissRequest = vm::dismissBatch,
-            title = { Text("一键评教所有课程和老师？") },
+            title = { Text(if (isTeacherScope) "一键评教本课所有老师？" else "一键评教所有课程和老师？") },
             text = {
                 Column {
                     if (state.batchPreparing) {
@@ -165,9 +250,13 @@ fun EvalScreen(
                     }
                     state.batchPreviewError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     state.batchPlan?.let { plan ->
-                        Text("${plan.coursesByTask.size} 个任务，待评课程 ${plan.pendingCourses} 项，预计待评教师 ${plan.pendingTeachers} 项。")
-                        if (plan.unknownTeacherCourses > 0) Text("另有 ${plan.unknownTeacherCourses} 门课程需提交课程评价后才能确认教师数量。")
-                        Text("保护草稿或历史提交记录 ${plan.protected} 项；每次最多提交 ${EvalBatchPlan.MAX_SUBMISSIONS} 项。")
+                        if (plan.teachersOnly) {
+                            Text("当前课程待评教师 ${plan.pendingTeachers} 项。")
+                        } else {
+                            Text("当前任务待评课程 ${plan.pendingCourses} 项，预计待评教师 ${plan.pendingTeachers} 项。")
+                            if (plan.unknownTeacherCourses > 0) Text("另有 ${plan.unknownTeacherCourses} 门课程需提交课程评价后才能确认教师数量。")
+                        }
+                        Text("保护草稿或历史提交记录 ${plan.protected} 项；将一次提交全部待评项（间隔 500ms）。")
                         Spacer(Modifier.height(8.dp))
                         Text("将按现有高分规则和默认中文评语直接提交；已有草稿、已评和结果待确认对象均跳过。遇到失败或限流即暂停，不自动重试提交。")
                     }
@@ -179,7 +268,7 @@ fun EvalScreen(
                     onClick = vm::startBatch,
                     enabled = !state.batchPreparing && plan != null &&
                         (plan.pendingCourses + plan.pendingTeachers + plan.unknownTeacherCourses > 0),
-                ) { Text("开始本批次（最多20项）") }
+                ) { Text("开始评教") }
             },
             dismissButton = { TextButton(onClick = vm::dismissBatch) { Text("取消") } },
         )
@@ -204,35 +293,19 @@ fun EvalScreen(
 
 @Composable
 private fun BatchBar(state: EvalUiState, vm: EvalViewModel) {
-    val eligible = if (state.page == EvalPage.TASKS) {
-        state.tasks.any { it.currentStatus == "进行中" && it.pjfs == "打分" }
-    } else {
-        state.task?.currentStatus == "进行中" && state.task.pjfs == "打分"
+    val eligible = when (state.page) {
+        EvalPage.COURSES -> state.task?.currentStatus == "进行中" && state.task.pjfs == "打分"
+        EvalPage.TEACHERS -> state.task?.currentStatus == "进行中" && state.task.pjfs == "打分" && state.teacherParent != null
+        EvalPage.TASKS, EvalPage.FORM -> false
     }
-    if (!eligible && state.batch.result == null && !state.batch.running) return
+    if (!eligible) return
+    val label = if (state.page == EvalPage.TEACHERS) "一键评教本课所有老师" else "一键评教所有课程和老师"
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        if (state.batch.running) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.width(8.dp))
-                Text(if (state.batch.stopping) "正在停止，等待当前请求结束…" else "正在批量评教…")
-            }
-            Text(state.batch.current, style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = vm::stopBatch, enabled = !state.batch.stopping) { Text("停止后续评价") }
-        } else {
-            Button(
-                onClick = vm::requestBatch,
-                enabled = eligible && !state.loading && state.error == null,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("一键评教所有课程和老师") }
-            state.batch.result?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall)
-                Text(state.batch.current, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-        if (state.batch.running || state.batch.result != null) {
-            Text("已提交 ${state.batch.submitted} 项，跳过已评 ${state.batch.skipped} 项，保护 ${state.batch.protected} 项", style = MaterialTheme.typography.bodySmall)
-        }
+        Button(
+            onClick = vm::requestBatch,
+            enabled = !state.loading && state.error == null && !state.batch.running && !state.batchPreparing,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(label) }
     }
 }
 
@@ -330,11 +403,13 @@ private fun CourseListView(state: EvalUiState, vm: EvalViewModel) {
         ) {
             items(state.courses, key = { listOf(it.id, it.coursecode, it.classno, it.yearterm, it.pjcoursetype, it.jobnumber).joinToString("|") }, contentType = { "course" }) { c ->
                 val taskActive = state.task?.currentStatus == "进行中"
+                val needsCourseEval = c.pjtype != "hjjskc" || c.requiresCourseEval(state.task)
                 val openable = !state.batch.running && (c.isEvaluated || taskActive)
                 CourseRow(
                     c = c,
+                    requiresCourseEval = needsCourseEval,
                     openable = openable,
-                    onClick = { vm.openCourse(c) },
+                    onClick = { if (needsCourseEval) vm.openCourse(c) else vm.openTeachers(c) },
                     onTeachersClick = { vm.openTeachers(c) },
                 )
             }
@@ -345,6 +420,7 @@ private fun CourseListView(state: EvalUiState, vm: EvalViewModel) {
 @Composable
 private fun CourseRow(
     c: EvalCourse,
+    requiresCourseEval: Boolean,
     openable: Boolean,
     onClick: () -> Unit,
     onTeachersClick: () -> Unit,
@@ -382,9 +458,12 @@ private fun CourseRow(
                     }
                 }
                 Spacer(Modifier.width(12.dp))
-                CourseEvaluationStatusChip(c)
+                CourseEvaluationStatusChip(c, requiresCourseEval)
             }
-            if (c.pjtype == "hjjskc" && c.isEvaluated && !c.isComplete) {
+            val showRemaining = c.pjtype == "hjjskc" &&
+                (if (requiresCourseEval) c.courseUnlocked else true) &&
+                c.remainingTeachers != 0
+            if (showRemaining) {
                 Text(
                     c.remainingTeachers?.let { "还差 $it 位教师" } ?: "教师评价进度未知",
                     Modifier.padding(start = 14.dp, end = 14.dp, bottom = 4.dp),
@@ -406,13 +485,19 @@ private fun CourseRow(
 }
 
 @Composable
-private fun CourseEvaluationStatusChip(course: EvalCourse) {
+private fun CourseEvaluationStatusChip(course: EvalCourse, requiresCourseEval: Boolean) {
+    val complete = if (course.pjtype == "hjjskc" && !requiresCourseEval) {
+        course.remainingTeachers == 0
+    } else {
+        course.isComplete
+    }
     val label = when {
+        course.pjtype == "hjjskc" && !requiresCourseEval -> if (complete) "已完成" else "待评教师"
         !course.isEvaluated -> "未评"
         course.isComplete -> "已完成"
         else -> "未完成"
     }
-    EvaluationStatusChip(course.isComplete, label)
+    EvaluationStatusChip(complete, label)
 }
 
 @Composable
@@ -447,7 +532,7 @@ private fun TeacherListView(state: EvalUiState, vm: EvalViewModel) {
                 val taskActive = state.task?.currentStatus == "进行中"
                 TeacherRow(
                     teacher = teacher,
-                    openable = teacher.isEvaluated || taskActive,
+                    openable = !state.batch.running && (teacher.isEvaluated || taskActive),
                     onClick = { vm.openTeacher(teacher) },
                 )
             }

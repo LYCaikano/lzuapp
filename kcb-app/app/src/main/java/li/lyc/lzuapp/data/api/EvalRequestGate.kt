@@ -3,13 +3,11 @@ package li.lyc.lzuapp.data.api
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlin.random.Random
 
 /** Shared by every jwqe read, login, retry and write, including manual evaluation. */
 class EvalRequestGate(
     private val store: Store = MemoryStore(),
     private val now: () -> Long = System::currentTimeMillis,
-    private val jitter: (Long) -> Long = { Random.nextLong(it + 1) },
 ) {
     data class State(val readAt: Long = 0, val writeAt: Long = 0, val blockedUntil: Long = 0)
     interface Store {
@@ -30,7 +28,10 @@ class EvalRequestGate(
         // Persist the reservation before sending, so a restart cannot bypass spacing.
         fun reserve() {
             val time = now()
-            state = state.copy(readAt = time + 1000 + jitter(250), writeAt = time + 2000 + jitter(1000))
+            state = state.copy(
+                readAt = time + REQUEST_INTERVAL_MS,
+                writeAt = time + REQUEST_INTERVAL_MS,
+            )
             store.save(state)
         }
         reserve()
@@ -44,6 +45,10 @@ class EvalRequestGate(
             // Failed attempts consume the same budget; no burst after a slow response.
             reserve()
         }
+    }
+
+    companion object {
+        const val REQUEST_INTERVAL_MS = 500L
     }
 }
 

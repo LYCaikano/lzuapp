@@ -14,6 +14,7 @@ import li.lyc.lzuapp.data.api.model.EvalQuestion
 import li.lyc.lzuapp.data.api.model.EvalTask
 import li.lyc.lzuapp.data.repo.EvalDataSource
 import li.lyc.lzuapp.data.repo.EvalRepository
+import li.lyc.lzuapp.data.repo.requiresCourseEval
 import li.lyc.lzuapp.util.ActionCooldown
 
 /** 任务列表 → 课程列表 → 合讲教师列表 → 评教表单；普通课程跳过教师列表 */
@@ -49,9 +50,12 @@ data class EvalUiState(
     val scrollToQuestion: Long? = null,
     val showAutoFillConfirm: Boolean = false,
     val showBatchConfirm: Boolean = false,
+    val showBatchResult: Boolean = false,
     val batchPreparing: Boolean = false,
     val batchPlan: EvalBatchPlan? = null,
     val batchPreviewError: String? = null,
+    val batchTotalEstimate: Int = 0,
+    val batchUnknownTeachers: Boolean = false,
     val batch: EvalBatchState = EvalBatchState(),
 ) {
     val blocksBack: Boolean
@@ -151,7 +155,7 @@ class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
         if (!cooldown()) return
         val task = _uiState.value.task ?: return
         if (course.pjtype != "hjjskc") return
-        if ((course.hjjss ?: 0) > (task.hjjstask ?: 0) && course.pjjgid == null) {
+        if (course.requiresCourseEval(task) && course.pjjgid == null) {
             _uiState.value = _uiState.value.copy(toast = "请先进行课程评价")
             return
         }
@@ -545,14 +549,21 @@ class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
     fun requestBatch() {
         val s = _uiState.value
         if (s.loading || s.error != null || s.blocksBack) return
-        if (s.page != EvalPage.TASKS && s.page != EvalPage.COURSES) return
-        if (s.page == EvalPage.TASKS && s.tasks.none { it.currentStatus == "进行中" && it.pjfs == "打分" }) return
-        if (s.page == EvalPage.COURSES && (s.task?.currentStatus != "进行中" || s.task.pjfs != "打分")) return
-        val taskId = if (s.page == EvalPage.COURSES) s.task?.taskid else null
-        _uiState.value = s.copy(showBatchConfirm = true, batchPreparing = true, batchPlan = null, batchPreviewError = null)
+        if (s.page != EvalPage.COURSES && s.page != EvalPage.TEACHERS) return
+        if (s.task?.currentStatus != "进行中" || s.task.pjfs != "打分") return
+        val taskId = s.task.taskid
+        val parentCourse = if (s.page == EvalPage.TEACHERS) s.teacherParent else null
+        if (s.page == EvalPage.TEACHERS && parentCourse == null) return
+        _uiState.value = s.copy(
+            showBatchConfirm = true,
+            showBatchResult = false,
+            batchPreparing = true,
+            batchPlan = null,
+            batchPreviewError = null,
+        )
         batchPreviewJob = viewModelScope.launch {
             try {
-                val plan = EvalBatchRunner(repo).preview(taskId)
+                val plan = EvalBatchRunner(repo).preview(taskId, parentCourse)
                 _uiState.value = _uiState.value.copy(batchPreparing = false, batchPlan = plan)
             } catch (e: CancellationException) {
                 throw e
@@ -567,19 +578,36 @@ class EvalViewModel(private val repo: EvalDataSource) : ViewModel() {
         _uiState.value = _uiState.value.copy(showBatchConfirm = false, batchPreparing = false, batchPlan = null)
     }
 
+    fun dismissBatchResult() {
+        _uiState.value = _uiState.value.copy(showBatchResult = false)
+    }
+
     fun startBatch() {
         val s = _uiState.value
         val plan = s.batchPlan ?: return
         if (!s.showBatchConfirm || s.batch.running || s.batchPreparing) return
         stopBatch = false
-        val taskId = if (s.page == EvalPage.COURSES) s.task?.taskid else null
-        _uiState.value = s.copy(showBatchConfirm = false, batch = EvalBatchState(running = true))
+        val taskId = s.task?.taskid ?: return
+        val parentCourse = if (s.page == EvalPage.TEACHERS) s.teacherParent else null
+        val totalEstimate = plan.pendingCourses + plan.pendingTeachers
+        val unknownTeachers = plan.unknownTeacherCourses > 0
+        _uiState.value = s.copy(
+            showBatchConfirm = false,
+            showBatchResult = false,
+            batchTotalEstimate = totalEstimate,
+            batchUnknownTeachers = unknownTeachers,
+            batch = EvalBatchState(running = true),
+        )
         viewModelScope.launch {
             EvalBatchRunner(repo).run(taskId, { stopBatch }, { progress ->
-                _uiState.value = _uiState.value.copy(batch = progress.copy(stopping = stopBatch && progress.running))
-            }, plan)
+                _uiState.value = _uiState.value.copy(
+                    batch = progress.copy(stopping = stopBatch && progress.running),
+                    showBatchResult = !progress.running && progress.result != null,
+                )
+            }, plan, parentCourse)
             when (s.page) {
                 EvalPage.COURSES -> s.task?.let { loadCourses(it) }
+                EvalPage.TEACHERS -> if (s.task != null && parentCourse != null) loadTeachers(s.task, parentCourse)
                 else -> loadTasks()
             }
         }

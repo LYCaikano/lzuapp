@@ -15,6 +15,8 @@ import li.lyc.lzuapp.data.api.model.EvalOption
 import li.lyc.lzuapp.data.api.model.EvalQuestion
 import li.lyc.lzuapp.data.api.model.EvalSubmitItem
 import li.lyc.lzuapp.data.api.model.EvalTask
+import li.lyc.lzuapp.data.repo.courseUnlocked
+import li.lyc.lzuapp.data.repo.requiresCourseEval
 import li.lyc.lzuapp.data.repo.targetKey
 import li.lyc.lzuapp.data.repo.EvalDataSource
 import li.lyc.lzuapp.data.repo.EvalRepository.EvalResult
@@ -58,7 +60,7 @@ class EvalBatchRunnerTest {
         }
         override suspend fun teachers(task: EvalTask, course: EvalCourse): EvalResult<List<EvalCourse>> {
             teacherReads++
-            check(course.isEvaluated) { "教师必须在课程提交并刷新后查询" }
+            check(!course.requiresCourseEval(task) || course.courseUnlocked) { "教师必须在课程提交并刷新后查询" }
             return EvalResult.Ok(teacherList)
         }
         override suspend fun questions(indexid: String, pjcoursetype: String): EvalResult<List<EvalQuestion>> {
@@ -86,8 +88,60 @@ class EvalBatchRunnerTest {
         assertEquals(10.0, repo.submitted.single().second.evaluateResult.single().index_score, 0.0)
     }
 
-    @Test fun submitsJointCourseBeforeAllPendingTeachers() = runTest {
+    @Test fun evaluatesJointTeachersDirectlyWhenCourseEvalNotRequired() = runTest {
+        val jointTask = task.copy(hjjstask = 3)
+        val jointCourse = course.copy(pjtype = "hjjskc", hjjss = 3)
         val repo = Fake().apply {
+            taskList = listOf(jointTask)
+            courseList = listOf(jointCourse)
+            teacherList = listOf(
+                course.copy(pjtype = "hjjspj", jobnumber = "T1", pjjgid = 50, speakstates = 1),
+                course.copy(pjtype = "hjjspj", jobnumber = "T2"),
+                course.copy(pjtype = "hjjspj", jobnumber = "T3", pjjgid = 20, speakstates = 2),
+            )
+            // Even a legacy attempted marker on the course must not block its teachers.
+            journal.add(listOf(jointTask.taskid.toString()) + jointCourse.targetKey())
+        }
+        val runner = EvalBatchRunner(repo)
+        val plan = runner.preview(null)
+        assertEquals(0, plan.pendingCourses)
+        assertEquals(2, plan.pendingTeachers)
+        assertEquals(0, plan.protected)
+        val result = runner.run(null, { false }, {}, plan)
+        assertEquals(listOf("hjjspj", "hjjspj"), repo.submitted.map { it.first.pjtype })
+        assertEquals(listOf(2, 2), repo.submitted.map { it.second.speakstates })
+        assertEquals(50L, repo.submitted[0].second.tevaluateResultid)
+        assertEquals(2, result.submitted)
+        assertEquals(1, result.skipped)
+    }
+
+    @Test fun teachersOnlyPreviewAndRunEvaluatesOnlyTeachersForSelectedCourse() = runTest {
+        val jointTask = task.copy(hjjstask = 3)
+        val jointCourse = course.copy(pjtype = "hjjskc", hjjss = 4, hassubmit = 1, pjjgid = 100)
+        val otherCourse = course.copy(id = 2, coursecode = "B", coursename = "离散数学")
+        val repo = Fake().apply {
+            taskList = listOf(jointTask)
+            courseList = listOf(jointCourse, otherCourse)
+            teacherList = listOf(
+                course.copy(pjtype = "hjjspj", jobnumber = "T1"),
+                course.copy(pjtype = "hjjspj", jobnumber = "T2", pjjgid = 20, speakstates = 2),
+            )
+        }
+        val runner = EvalBatchRunner(repo)
+        val plan = runner.preview(jointTask.taskid, jointCourse)
+        assertTrue(plan.teachersOnly)
+        assertEquals(0, plan.pendingCourses)
+        assertEquals(1, plan.pendingTeachers)
+        val result = runner.run(jointTask.taskid, { false }, {}, plan, jointCourse)
+        assertEquals(listOf("hjjspj"), repo.submitted.map { it.first.pjtype })
+        assertEquals(1, result.submitted)
+        assertEquals(1, result.skipped)
+    }
+
+    @Test fun submitsJointCourseBeforeAllPendingTeachers() = runTest {
+        val jointTask = task.copy(hjjstask = 2)
+        val repo = Fake().apply {
+            taskList = listOf(jointTask)
             courseList = listOf(course.copy(pjtype = "hjjskc", hjjss = 3))
             teacherList = listOf(
                 course.copy(pjtype = "hjjspj", jobnumber = "T1"),
@@ -103,8 +157,10 @@ class EvalBatchRunnerTest {
     }
 
     @Test fun stillVisitsTeachersWhenParentCourseIsAlreadyEvaluated() = runTest {
+        val jointTask = task.copy(hjjstask = 2)
         val repo = Fake().apply {
-            courseList = listOf(course.copy(pjtype = "hjjskc", hassubmit = 1, pjjgid = 100))
+            taskList = listOf(jointTask)
+            courseList = listOf(course.copy(pjtype = "hjjskc", hjjss = 3, hassubmit = 1, pjjgid = 100))
             teacherList = listOf(course.copy(pjtype = "hjjspj", jobnumber = "T1"))
         }
         val result = EvalBatchRunner(repo).run(null, { false }, {})
@@ -112,9 +168,28 @@ class EvalBatchRunnerTest {
         assertEquals(1, result.skipped)
     }
 
-    @Test fun doesNotSubmitTeachersUntilCourseStateIsVisible() = runTest {
+    @Test fun jointCourseUnlockedByPjjgidProceedsToTeachersWithoutResubmittingCourse() = runTest {
+        val jointTask = task.copy(hjjstask = 2)
         val repo = Fake().apply {
-            courseList = listOf(course.copy(pjtype = "hjjskc"))
+            taskList = listOf(jointTask)
+            courseList = listOf(course.copy(pjtype = "hjjskc", hjjss = 3, hassubmit = 0, pjjgid = 100))
+            teacherList = listOf(course.copy(pjtype = "hjjspj", jobnumber = "T1"))
+        }
+        val plan = EvalBatchRunner(repo).preview(null)
+        assertEquals(0, plan.pendingCourses)
+        assertEquals(1, plan.pendingTeachers)
+        assertEquals(1, plan.protected)
+        val result = EvalBatchRunner(repo).run(null, { false }, {}, plan)
+        assertEquals(listOf("hjjspj"), repo.submitted.map { it.first.pjtype })
+        assertEquals(1, result.submitted)
+        assertEquals(1, result.protected)
+    }
+
+    @Test fun doesNotSubmitTeachersUntilCourseStateIsVisible() = runTest {
+        val jointTask = task.copy(hjjstask = 2)
+        val repo = Fake().apply {
+            taskList = listOf(jointTask)
+            courseList = listOf(course.copy(pjtype = "hjjskc", hjjss = 3))
             refreshVisible = false
         }
         val result = EvalBatchRunner(repo).run(null, { false }, {})
@@ -203,15 +278,15 @@ class EvalBatchRunnerTest {
         }
     }
 
-    @Test fun previewDoesNotSubmitAndRunStopsAtTwentyWrites() = runTest {
+    @Test fun previewDoesNotSubmitAndRunEvaluatesAllPendingItemsWithoutTwentyCap() = runTest {
         val repo = Fake().apply { courseList = (1L..25L).map { course.copy(id = it, coursecode = "C$it") } }
         val runner = EvalBatchRunner(repo)
         val plan = runner.preview(null)
         assertEquals(25, plan.pendingCourses)
         assertTrue(repo.submitted.isEmpty())
         val result = runner.run(null, { false }, {}, plan)
-        assertEquals(20, repo.submitted.size)
-        assertTrue(result.result.orEmpty().contains("20项上限"))
+        assertEquals(25, repo.submitted.size)
+        assertTrue(result.result.orEmpty().startsWith("全部完成"))
     }
 
     @Test fun unknownFailedWriteStaysProtectedOnNextRun() = runTest {
@@ -308,6 +383,11 @@ class EvalBatchRunnerTest {
             advanceUntilIdle()
             vm.requestBatch()
             advanceUntilIdle()
+            assertTrue(!vm.uiState.value.showBatchConfirm)
+            vm.openTask(task)
+            advanceUntilIdle()
+            vm.requestBatch()
+            advanceUntilIdle()
             repo.onSubmit = {
                 assertTrue(vm.uiState.value.blocksBack)
                 vm.openTask(task)
@@ -319,7 +399,7 @@ class EvalBatchRunnerTest {
             vm.startBatch()
             vm.startBatch()
             runCurrent()
-            assertEquals(EvalPage.TASKS, vm.uiState.value.page)
+            assertEquals(EvalPage.COURSES, vm.uiState.value.page)
             advanceUntilIdle()
             assertEquals(1, repo.submitted.size)
             assertTrue(!vm.uiState.value.batch.running)

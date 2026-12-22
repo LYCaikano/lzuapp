@@ -20,26 +20,26 @@ class EvalRequestGateTest {
         override fun save(state: EvalRequestGate.State) { this.state = state }
     }
 
-    @Test fun concurrentReadsAndWritesShareOneBudgetWithJitter() = runTest {
-        val gate = EvalRequestGate(now = { testScheduler.currentTime }, jitter = { it })
+    @Test fun concurrentReadsAndWritesShareOneBudgetWithFiveHundredMsSpacing() = runTest {
+        val gate = EvalRequestGate(now = { testScheduler.currentTime })
         val starts = mutableListOf<Long>()
         launch { gate.request(false) { starts.add(testScheduler.currentTime) } }
         launch { gate.request(false) { starts.add(testScheduler.currentTime) } }
         launch { gate.request(true) { starts.add(testScheduler.currentTime) } }
         testScheduler.advanceUntilIdle()
-        assertEquals(listOf(0L, 1250L, 4250L), starts)
+        assertEquals(listOf(0L, 500L, 1000L), starts)
     }
 
     @Test fun failuresAreThrottledAndCooldownSurvivesGateRecreation() = runTest {
         val store = Store()
         val clock = { testScheduler.currentTime }
-        val gate = EvalRequestGate(store, clock, { 0 })
+        val gate = EvalRequestGate(store, clock)
         try { gate.request(true) { error("network") } } catch (_: IllegalStateException) { }
-        gate.request(true) { assertEquals(2000L, clock()) }
+        gate.request(true) { assertEquals(500L, clock()) }
         try { gate.request(false) { throw EvalRateLimitedException(60_000) } } catch (_: EvalRateLimitedException) { }
         var sent = false
         try {
-            EvalRequestGate(store, clock, { 0 }).request(false) { sent = true }
+            EvalRequestGate(store, clock).request(false) { sent = true }
             fail("Cooldown must fail closed")
         } catch (_: EvalRateLimitedException) { }
         assertTrue(!sent)

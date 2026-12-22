@@ -7,7 +7,9 @@ import li.lyc.lzuapp.data.api.model.EvalTask
 import li.lyc.lzuapp.data.repo.EvalDataSource
 import li.lyc.lzuapp.data.repo.EvalRepository
 import li.lyc.lzuapp.data.repo.EvalRepository.EvalResult
+import li.lyc.lzuapp.data.repo.courseUnlocked
 import li.lyc.lzuapp.data.repo.hasDraft
+import li.lyc.lzuapp.data.repo.requiresCourseEval
 import li.lyc.lzuapp.data.repo.targetKey
 import li.lyc.lzuapp.data.repo.uniqueTargets
 
@@ -29,16 +31,40 @@ data class EvalBatchPlan(
     val protected: Int,
     val unknownTeacherCourses: Int,
     val teachersByParent: Map<List<String>, List<EvalCourse>> = emptyMap(),
-) {
-    companion object { const val MAX_SUBMISSIONS = 20 }
-}
+    val teachersOnly: Boolean = false,
+)
 
 internal class EvalBatchRunner(private val repo: EvalDataSource) {
     /** Read-only, bounded discovery; no form, draft or submission is changed. */
-    suspend fun preview(taskId: Long?): EvalBatchPlan {
+    suspend fun preview(taskId: Long?, parentCourse: EvalCourse? = null): EvalBatchPlan {
         val tasks = repo.tasks().valueOrThrow().filter {
             it.currentStatus == "进行中" && it.pjfs == "打分" && (taskId == null || it.taskid == taskId)
         }.distinctBy { it.taskid }
+        if (parentCourse != null) {
+            val task = tasks.firstOrNull() ?: error("任务状态已变化，请重新预览")
+            val rows = repo.courses(task).valueOrThrow().uniqueTargets()
+            val parent = rows.firstOrNull { it.targetKey() == parentCourse.targetKey() }
+                ?: error("当前课程已变化，请重新预览")
+            check(!parent.requiresCourseEval(task) || parent.courseUnlocked) { "请先进行课程评价" }
+            var teachers = 0
+            var protected = 0
+            val teacherRows = repo.teachers(task, parent).valueOrThrow().uniqueTargets()
+            for (teacher in teacherRows) {
+                if (!teacher.isEvaluated) {
+                    if (teacher.hasDraft || repo.wasBatchAttempted(task, teacher)) protected++ else teachers++
+                }
+            }
+            val key = listOf(task.taskid.toString()) + parent.targetKey()
+            return EvalBatchPlan(
+                coursesByTask = mapOf(task to listOf(parent)),
+                pendingCourses = 0,
+                pendingTeachers = teachers,
+                protected = protected,
+                unknownTeacherCourses = 0,
+                teachersByParent = mapOf(key to teacherRows),
+                teachersOnly = true,
+            )
+        }
         check(tasks.size <= 10) { "进行中的任务超过10个，请进入单个任务预览" }
         var courses = 0
         var teachers = 0
@@ -51,21 +77,25 @@ internal class EvalBatchRunner(private val repo: EvalDataSource) {
             check(plan.values.sumOf { it.size } + rows.size <= 100) { "预览超过100门课程，请进入单个任务操作" }
             plan[task] = rows
             for (course in rows) {
-                val guarded = !course.isEvaluated && (course.hasDraft || repo.wasBatchAttempted(task, course))
-                if (!course.isEvaluated) {
+                val isJoint = course.pjtype == "hjjskc"
+                val needsCourseEval = !isJoint || course.requiresCourseEval(task)
+                val guarded = needsCourseEval && !course.isEvaluated &&
+                    (course.hasDraft || repo.wasBatchAttempted(task, course))
+                if (needsCourseEval && !course.isEvaluated) {
                     if (guarded) protected++ else courses++
                 }
-                if (course.pjtype == "hjjskc" && !guarded) {
-                    if (course.isEvaluated) {
-                        val rows = repo.teachers(task, course).valueOrThrow().uniqueTargets()
-                        teacherSnapshots[listOf(task.taskid.toString()) + course.targetKey()] = rows
-                        for (teacher in rows) {
+                if (isJoint) {
+                    // When hjjss <= hjjstask or the course already has a non-zero pjjgid, teacher listing is unlocked directly.
+                    if (!needsCourseEval || course.courseUnlocked) {
+                        val teacherRows = repo.teachers(task, course).valueOrThrow().uniqueTargets()
+                        teacherSnapshots[listOf(task.taskid.toString()) + course.targetKey()] = teacherRows
+                        for (teacher in teacherRows) {
                             if (!teacher.isEvaluated) {
                                 if (teacher.hasDraft || repo.wasBatchAttempted(task, teacher)) protected++ else teachers++
                             }
                         }
-                    } else {
-                        // Teacher listing may require a submitted course. Label these counts as estimates.
+                    } else if (!guarded) {
+                        // Teacher listing requires a submitted course when hjjss > hjjstask. Label these counts as estimates.
                         val remaining = course.remainingTeachers ?: course.hjjss
                         if (remaining == null) unknown++ else teachers += remaining.coerceAtLeast(0)
                     }
@@ -80,6 +110,7 @@ internal class EvalBatchRunner(private val repo: EvalDataSource) {
         shouldStop: () -> Boolean,
         onProgress: (EvalBatchState) -> Unit,
         plan: EvalBatchPlan? = null,
+        parentCourse: EvalCourse? = null,
     ): EvalBatchState {
         var progress = EvalBatchState(running = true)
         val submittedTargets = mutableSetOf<List<String>>()
@@ -113,7 +144,6 @@ internal class EvalBatchRunner(private val repo: EvalDataSource) {
             val course = if (target.isEvaluated || target.hasDraft) target else
                 cached?.firstOrNull { it.targetKey() == target.targetKey() } ?: target
             if (guarded(task, course)) return
-            if (progress.submitted >= EvalBatchPlan.MAX_SUBMISSIONS) throw BatchLimit()
             val questionKey = task.indexid to course.pjcoursetype
             val questions = questionCache[questionKey] ?: repo.questions(task.indexid, course.pjcoursetype)
                 .valueOrThrow().sortedBy { it.ordor }.also { questionCache[questionKey] = it }
@@ -134,9 +164,15 @@ internal class EvalBatchRunner(private val repo: EvalDataSource) {
             progress = progress.copy(submitted = progress.submitted + 1)
             publish()
         }
+        suspend fun evaluateTeachers(task: EvalTask, parent: EvalCourse) {
+            val teachers = teacherCache[parentKey(task, parent)] ?: repo.teachers(task, parent)
+                .valueOrThrow().uniqueTargets().also { teacherCache[parentKey(task, parent)] = it }
+            check(teachers.isNotEmpty()) { "教师列表为空，请手动检查" }
+            for (teacher in teachers) evaluate(task, teacher, parent)
+        }
         publish()
         return try {
-            val confirmed = plan ?: preview(taskId)
+            val confirmed = plan ?: preview(taskId, parentCourse)
             courseCache.putAll(confirmed.coursesByTask.mapKeys { it.key.taskid })
             teacherCache.putAll(confirmed.teachersByParent)
             checkpoint()
@@ -146,17 +182,27 @@ internal class EvalBatchRunner(private val repo: EvalDataSource) {
             for ((oldTask, courses) in confirmed.coursesByTask) {
                 val task = activeTasks[oldTask.taskid] ?: error("任务状态已变化，请重新预览")
                 for (course in courses.uniqueTargets()) {
-                    evaluate(task, course)
+                    if (confirmed.teachersOnly) {
+                        check(!course.requiresCourseEval(task) || course.courseUnlocked) { "请先进行课程评价" }
+                        evaluateTeachers(task, course)
+                        continue
+                    }
                     if (course.pjtype == "hjjskc") {
+                        if (!course.requiresCourseEval(task)) {
+                            // Official H5 hides course evaluation when hjjss <= hjjstask; evaluate teachers directly.
+                            evaluateTeachers(task, course)
+                            continue
+                        }
+                        evaluate(task, course)
                         var parent = courseCache[task.taskid]?.firstOrNull { it.targetKey() == course.targetKey() } ?: course
                         val justSubmitted = parentKey(task, course) in submittedTargets
-                        if (!parent.isEvaluated && !justSubmitted) continue
-                        if (justSubmitted && !parent.isEvaluated) {
+                        if (!parent.courseUnlocked && !justSubmitted) continue
+                        if (justSubmitted && !parent.courseUnlocked) {
                             parent = fresh(task, course, null)
                         }
-                        if (!parent.isEvaluated && justSubmitted) {
+                        if (!parent.courseUnlocked && justSubmitted) {
                             repeat(2) {
-                                if (!parent.isEvaluated) {
+                                if (!parent.courseUnlocked) {
                                     checkpoint()
                                     delay(1000)
                                     parent = fresh(task, course, null)
@@ -164,22 +210,19 @@ internal class EvalBatchRunner(private val repo: EvalDataSource) {
                             }
                         }
                         // A protected draft/unknown result must not be auto-submitted to unlock teachers.
-                        if (!parent.isEvaluated) {
+                        if (!parent.courseUnlocked) {
                             check((listOf(task.taskid.toString()) + parent.targetKey()) !in submittedTargets) { "课程提交后状态尚未更新，请稍后刷新再继续" }
                             if (parent.hasDraft || repo.wasBatchAttempted(task, parent)) continue
                             error("课程提交后状态尚未更新，请稍后刷新再继续")
                         }
-                        val teachers = teacherCache[parentKey(task, parent)] ?: repo.teachers(task, parent)
-                            .valueOrThrow().uniqueTargets().also { teacherCache[parentKey(task, parent)] = it }
-                        check(teachers.isNotEmpty()) { "教师列表为空，请手动检查" }
-                        for (teacher in teachers) evaluate(task, teacher, parent)
+                        evaluateTeachers(task, parent)
+                    } else {
+                        evaluate(task, course)
                     }
                 }
             }
             checkpoint()
-            progress.copy(running = false, result = "本批次完成；受保护对象请手动核对")
-        } catch (_: BatchLimit) {
-            progress.copy(running = false, result = "已达到单次20项上限；请重新预览后继续")
+            progress.copy(running = false, result = "全部完成；受保护对象请手动核对")
         } catch (_: BatchStopped) {
             progress.copy(running = false, result = "已停止，已提交的评价已保留")
         } catch (e: CancellationException) {
@@ -190,7 +233,6 @@ internal class EvalBatchRunner(private val repo: EvalDataSource) {
     }
 
     private class BatchStopped : RuntimeException()
-    private class BatchLimit : RuntimeException()
     private fun <T> EvalResult<T>.valueOrThrow(): T = when (this) {
         is EvalResult.Ok -> data
         is EvalResult.Err -> error(message)
