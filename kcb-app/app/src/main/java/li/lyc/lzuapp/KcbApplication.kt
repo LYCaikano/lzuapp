@@ -109,7 +109,12 @@ class AppContainer(context: Context) {
             appContext,
             AppDatabase::class.java,
             "kcb.db",
-        ).addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4).build()
+        ).addMigrations(
+            AppDatabase.MIGRATION_1_2,
+            AppDatabase.MIGRATION_2_3,
+            AppDatabase.MIGRATION_3_4,
+            AppDatabase.MIGRATION_4_5,
+        ).build()
     }
     val repository: CourseRepository by lazy {
         CourseRepository(appContext, api, authStore, database).apply {
@@ -169,7 +174,7 @@ class AppContainer(context: Context) {
 
     val netRepository: NetRepository by lazy { NetRepository(appContext, authStore) }
     val gradeRepository: GradeRepository by lazy { GradeRepository(api, repository) }
-    val examRepository: ExamRepository by lazy { ExamRepository(api, repository) }
+    val examRepository: ExamRepository by lazy { ExamRepository(api, repository, database.examDao()) }
     val serviceTimeRepository: ServiceTimeRepository by lazy { ServiceTimeRepository(appContext, api) }
 
     private val coremailApi: CoremailApi by lazy { CoremailApi(baseHttpClient) }

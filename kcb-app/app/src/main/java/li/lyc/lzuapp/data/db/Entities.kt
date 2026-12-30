@@ -56,3 +56,36 @@ data class HiddenCourseEntity(
     val kch: String,
     val week: Int,
 )
+
+/** 用户手动添加的本地考试安排（仅保存在本机，退出账号时清除） */
+@Entity(tableName = "local_exams")
+data class LocalExamEntity(
+    @PrimaryKey val id: String,
+    val kcmc: String,
+    val ksrq: String,
+    val kskssj: String,
+    val ksjssj: String,
+    val xqmc: String? = null,
+    val jxlmc: String? = null,
+    val jsmc: String? = null,
+    val zwh: String? = null,
+    val kcb: String? = null,
+    val kspcmc: String? = null,
+    val ksxz: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+/** 已导入课表的本地考试块（纯本地展示，不上传服务器，退出账号时清除） */
+@Entity(tableName = "schedule_exams")
+data class ScheduleExamEntity(
+    @PrimaryKey val id: String,
+    val kcmc: String,
+    val ksrq: String,
+    val kskssj: String,
+    val ksjssj: String,
+    val location: String,
+    val kcb: String? = null,
+    val kspcmc: String? = null,
+    val ksxz: String? = null,
+    val importedAt: Long = System.currentTimeMillis(),
+)

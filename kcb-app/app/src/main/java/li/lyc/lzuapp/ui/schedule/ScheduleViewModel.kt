@@ -9,12 +9,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import li.lyc.lzuapp.data.AuthStore
 import li.lyc.lzuapp.data.db.CourseEntity
+import li.lyc.lzuapp.data.db.ExamDao
+import li.lyc.lzuapp.data.db.ScheduleExamEntity
 import li.lyc.lzuapp.data.db.SemesterEntity
 import li.lyc.lzuapp.data.repo.CourseRefreshResult
 import li.lyc.lzuapp.data.repo.CourseRepository
@@ -46,6 +49,7 @@ data class ScheduleUiState(
 class ScheduleViewModel(
     private val repo: CourseRepository,
     private val authStore: AuthStore? = null,
+    private val examDao: ExamDao? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ScheduleUiState())
@@ -75,6 +79,11 @@ class ScheduleViewModel(
         .map { list -> list.groupBy({ it.kch }, { it.week }).mapValues { (_, v) -> v.toSet() } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
+    /** 本地导入到课表的考试安排（纯本地展示，不上传服务器） */
+    val scheduleExams: StateFlow<List<ScheduleExamEntity>> =
+        (examDao?.observeScheduleExams() ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     /** 当前学期课程：按校历 (xn, xqm) 过滤；学期字段缺失的历史数据归入显示，避免误隐藏 */
     val courses: StateFlow<List<CourseEntity>> =
         combine(repo.observeCourses(), repo.observeSemester()) { cs, sem ->
@@ -90,25 +99,34 @@ class ScheduleViewModel(
         // 离线启动：用本地校历补自定义课的学期归属，避免归属缺失导致不可见
         viewModelScope.launch { repo.backfillMissingSemester() }
         // 周次/总周数/学期开始日期：随校历联动。
-        // 仅在校历实体内容变化时重置周次（忽略 updatedAt 时间戳），
-        // 例行重同步、课程变化等不清空用户手动选周。
+        // 仅在校历实体内容变化时重置周次（忽略 updatedAt 时间戳）；
+        // 导入考试周若超出校历总周数，仅扩展 totalWeeks 上限（不重置用户当前选周）
         var lastSem: SemesterEntity? = null
         var firstSem = true
         viewModelScope.launch {
-            repo.observeSemester().collect { sem ->
-                if (!firstSem && sem?.copy(updatedAt = 0L) == lastSem?.copy(updatedAt = 0L)) return@collect
-                firstSem = false
-                lastSem = sem
-                // currentWeek 钳制到 [1, totalWeeks]：学期结束后云端周次可能超过总周数，
-                // 直接喂给 Pager 会越界（空白页/"第 25 周/共 20 周"）
-                val weeks = sem?.totalWeeks?.coerceAtLeast(1) ?: 20
-                _uiState.value = _uiState.value.copy(
-                    semesterLoaded = true,
-                    currentWeek = (sem?.currentWeek ?: 1).coerceIn(1, weeks),
-                    totalWeeks = weeks,
-                    semesterStart = sem?.semesterStart,
-                )
-            }
+            combine(repo.observeSemester(), scheduleExams) { sem, exams -> sem to exams }
+                .collect { (sem, exams) ->
+                    val baseWeeks = sem?.totalWeeks?.coerceAtLeast(1) ?: 20
+                    val maxExamWeek = exams.mapNotNull { placeScheduleExam(it, sem?.semesterStart)?.week }
+                        .maxOrNull()?.coerceAtMost(30) ?: 0
+                    val effectiveWeeks = maxOf(baseWeeks, maxExamWeek)
+                    val semChanged = firstSem || sem?.copy(updatedAt = 0L) != lastSem?.copy(updatedAt = 0L)
+                    if (semChanged) {
+                        firstSem = false
+                        lastSem = sem
+                        _uiState.value = _uiState.value.copy(
+                            semesterLoaded = true,
+                            currentWeek = (sem?.currentWeek ?: 1).coerceIn(1, effectiveWeeks),
+                            totalWeeks = effectiveWeeks,
+                            semesterStart = sem?.semesterStart,
+                        )
+                    } else if (effectiveWeeks != _uiState.value.totalWeeks) {
+                        _uiState.value = _uiState.value.copy(
+                            totalWeeks = effectiveWeeks,
+                            currentWeek = _uiState.value.currentWeek.coerceIn(1, effectiveWeeks),
+                        )
+                    }
+                }
         }
         viewModelScope.launch {
             // 未登录（刚安装/已退出）时不发起同步：登录态 false→true 边沿触发静默刷新，
@@ -215,6 +233,11 @@ class ScheduleViewModel(
     fun unhideCourseAll(course: CourseEntity) {
         if (!hideCooldown.tryAcquire()) return
         viewModelScope.launch { repo.unhideCourseAll(course.kch) }
+    }
+
+    fun removeScheduleExam(id: String) {
+        if (!deleteCooldown.tryAcquire()) return
+        viewModelScope.launch { examDao?.deleteScheduleExam(id) }
     }
 
     fun setWeek(week: Int) {

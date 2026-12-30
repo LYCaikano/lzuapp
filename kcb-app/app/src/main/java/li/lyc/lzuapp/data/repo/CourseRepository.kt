@@ -980,6 +980,8 @@ class CourseRepository(
                     db.courseDao().deleteAll()
                     db.semesterDao().clear()
                     db.hiddenCourseDao().deleteAll()
+                    db.examDao().deleteAllLocalExams()
+                    db.examDao().deleteAllScheduleExams()
                 } finally {
                     try {
                         NetAutoLogin.syncState(context, false)

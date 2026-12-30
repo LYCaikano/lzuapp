@@ -77,6 +77,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -89,6 +90,7 @@ import androidx.core.graphics.toColorInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import li.lyc.lzuapp.data.db.CourseEntity
+import li.lyc.lzuapp.data.db.ScheduleExamEntity
 import li.lyc.lzuapp.data.db.SemesterEntity
 import li.lyc.lzuapp.theme.LocalIsDarkTheme
 import li.lyc.lzuapp.util.parseWeekSet
@@ -101,46 +103,14 @@ private val DAY_LABELS = listOf("一", "二", "三", "四", "五", "六", "日")
 /** 槽位(1..14) -> 显示标签：5、6 为午1/午2，7-14 显示 5..12 */
 internal val SLOT_LABELS = listOf("1", "2", "3", "4", "午1", "午2", "5", "6", "7", "8", "9", "10", "11", "12")
 
-/** 节次槽位总数 */
-internal const val SLOT_COUNT = 14
-
-/**
- * 节次时间表（14 槽，时间顺序，与官方 H5 时间表一致）：
- * 午1/午2 在第 4、5 节之间
- */
-private val SECTION_TIMES = listOf(
-    "08:30-09:15", "09:25-10:10", "10:30-11:15", "11:25-12:10",
-    "12:20-13:15", "13:25-14:20",
-    "14:30-15:15", "15:25-16:10", "16:30-17:15", "17:25-18:10",
-    "19:00-19:45", "19:55-20:40", "20:50-21:35", "21:45-22:30",
-)
-
-/** 每节时间拆分为 开始/结束 用于换行显示 */
-private val SECTION_TIME_PARTS: List<Pair<String, String>> =
-    SECTION_TIMES.map { t -> t.substringBefore('-') to t.substringAfter('-') }
-
 /** 午间课节次（仅 showNoonClasses 时显示） */
 private val NOON_SLOTS = setOf(5, 6)
-
-/**
- * 解析 14 位节次掩码 -> 起始槽位(1-based)、结束槽位
- * （掩码第 i 位 = 槽位 i+1，与 SECTION_TIMES 顺序一致）
- * 防御：掩码全 0 时按 1-2 节处理；长度异常（>14）时先截断到 14 位再解析，
- * 避免第一个 '1' 落在 14 位之后导致 coerceIn 区间为空抛 IllegalArgumentException。
- */
-fun CourseEntity.sectionRange(): Pair<Int, Int> {
-    val mask = jc.take(SLOT_COUNT)
-    val start = mask.indexOf('1') + 1
-    val end = mask.lastIndexOf('1') + 1
-    if (start == 0) return 1 to 2
-    return start to end.coerceIn(start, SLOT_COUNT)
-}
 
 /** 课程是否在本周上课。补课单次课（kcrq）按日期换算周次，仅当周显示。 */
 fun CourseEntity.inWeek(weekNo: Int, semesterStart: String?): Boolean {
     kcrq?.let { date ->
-        val d = parseDate(date)
-        val s = parseDate(semesterStart)
+        val d = parseScheduleDate(date)
+        val s = parseScheduleDate(semesterStart)
         if (d != null && s != null) {
             val days = ChronoUnit.DAYS.between(s, d)
             if (days >= 0) return days / 7 + 1 == weekNo.toLong()
@@ -150,73 +120,6 @@ fun CourseEntity.inWeek(weekNo: Int, semesterStart: String?): Boolean {
     }
     val w = weekNo.toString()
     return week.split(",").contains(w)
-}
-
-private fun parseDate(s: String?): LocalDate? {
-    if (s == null || s.isEmpty()) return null
-    return runCatching {
-        if (s.contains('-')) LocalDate.parse(s, DateTimeFormatter.ofPattern("yyyy-MM-dd"))
-        else LocalDate.parse(s, DateTimeFormatter.ofPattern("yyyyMMdd"))
-    }.getOrNull()
-}
-
-/** 课程在网格中的布局：列号与列数（同格多课侧排） */
-data class CoursePlacement(
-    val course: CourseEntity,
-    val day: Int,
-    val col: Int,
-    val colCount: Int,
-)
-
-/**
- * 贪心列分配：按天处理，槽位区间重叠的课程分配不同列。
- * 列数取"重叠连通簇"内最大列号+1（起始节不同但时段重叠的课同属一簇），
- * 与列分配逻辑口径一致，保证簇内课程互不遮挡。
- * 返回 (星期, 起始槽位) -> 该格课程布局。
- */
-private fun computeCoursePlacements(courses: List<CourseEntity>): Map<Pair<Int, Int>, List<CoursePlacement>> {
-    val result = mutableMapOf<Pair<Int, Int>, MutableList<CoursePlacement>>()
-    for (day in 1..7) {
-        val dayCourses = courses.filter { it.skxql == day }
-            .sortedWith(compareBy({ it.sectionRange().first }, { it.sectionRange().second }))
-        if (dayCourses.isEmpty()) continue
-        val colOf = mutableMapOf<CourseEntity, Int>()
-        for (c in dayCourses) {
-            val (s, e) = c.sectionRange()
-            var col = 0
-            while (true) {
-                val conflict = dayCourses.any { o ->
-                    colOf.containsKey(o) && colOf[o] == col && s <= o.sectionRange().second && o.sectionRange().first <= e
-                }
-                if (!conflict) break
-                col++
-            }
-            colOf[c] = col
-        }
-        // 区间重叠连通簇分组（传递闭包）：A 与 B 重叠、B 与 C 重叠则 A/B/C 同簇
-        val colCountOf = mutableMapOf<CourseEntity, Int>()
-        for (c in dayCourses) {
-            if (colCountOf.containsKey(c)) continue
-            val cluster = mutableListOf(c)
-            var i = 0
-            while (i < cluster.size) {
-                val (cs, ce) = cluster[i++].sectionRange()
-                for (o in dayCourses) {
-                    if (o in cluster) continue
-                    val (os, oe) = o.sectionRange()
-                    if (cs <= oe && os <= ce) cluster.add(o)
-                }
-            }
-            val count = cluster.maxOf { colOf[it]!! } + 1
-            cluster.forEach { colCountOf[it] = count }
-        }
-        for (c in dayCourses) {
-            val (s, _) = c.sectionRange()
-            result.getOrPut(day to s) { mutableListOf() }
-                .add(CoursePlacement(c, day, colOf[c]!!, colCountOf[c]!!))
-        }
-    }
-    return result
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -230,6 +133,7 @@ fun ScheduleScreen(
 ) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     val courses by vm.courses.collectAsStateWithLifecycle()
+    val scheduleExams by vm.scheduleExams.collectAsStateWithLifecycle()
     val semester by vm.semester.collectAsStateWithLifecycle()
     val hidden by vm.hidden.collectAsStateWithLifecycle()
 
@@ -292,6 +196,7 @@ fun ScheduleScreen(
                 // 同步期间保持课表可见，不用全屏转圈遮挡（状态由外层 Snackbar/控制栏小字反馈）
                 ScheduleGrid(
                     courses = courses,
+                    scheduleExams = scheduleExams,
                     currentWeek = state.currentWeek,
                     totalWeeks = state.totalWeeks,
                     showNoon = state.showNoonClasses,
@@ -304,6 +209,7 @@ fun ScheduleScreen(
                     onHideCourse = vm::hideCourse,
                     onUnhideCourse = vm::unhideCourse,
                     onUnhideCourseAll = vm::unhideCourseAll,
+                    onRemoveExam = vm::removeScheduleExam,
                 )
             } else {
                 Spacer(Modifier.weight(1f))
@@ -412,7 +318,7 @@ private fun rowSpanH(s: Int, e: Int, noonF: Float): Dp {
 @Composable
 private fun DayHeaderRow(currentWeek: Int, semesterStart: String?, todayCol: Int) {
     val weekStart = remember(currentWeek, semesterStart) {
-        parseDate(semesterStart)?.plusWeeks((currentWeek - 1).toLong())
+        parseScheduleDate(semesterStart)?.plusWeeks((currentWeek - 1).toLong())
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val dayW = (maxWidth - SECTION_LABEL_WIDTH - GRID_H_PADDING * 2) / 7
@@ -456,6 +362,7 @@ private fun DayHeaderRow(currentWeek: Int, semesterStart: String?, todayCol: Int
 @Composable
 private fun ScheduleGrid(
     courses: List<CourseEntity>,
+    scheduleExams: List<ScheduleExamEntity>,
     currentWeek: Int,
     totalWeeks: Int,
     showNoon: Boolean,
@@ -468,6 +375,7 @@ private fun ScheduleGrid(
     onHideCourse: (CourseEntity, Set<Int>) -> Unit,
     onUnhideCourse: (CourseEntity, Set<Int>) -> Unit,
     onUnhideCourseAll: (CourseEntity) -> Unit,
+    onRemoveExam: (String) -> Unit,
 ) {
     val pagerState = rememberPagerState(initialPage = (currentWeek - 1).coerceAtLeast(0)) { totalWeeks.coerceAtLeast(1) }
 
@@ -488,7 +396,7 @@ private fun ScheduleGrid(
     Column(Modifier.fillMaxSize()) {
         // 仅当当前显示的周是本周时才高亮今日列（滑动到其他周不高亮）
         val todayCol = remember(currentWeek, semesterStart) {
-            val s = parseDate(semesterStart) ?: return@remember 0
+            val s = parseScheduleDate(semesterStart) ?: return@remember 0
             val today = LocalDate.now()
             val weekStart = s.plusWeeks((currentWeek - 1).toLong())
             if (today >= weekStart && today < weekStart.plusDays(7)) today.dayOfWeek.value else 0
@@ -526,6 +434,9 @@ private fun ScheduleGrid(
                     !hiddenNow || showHiddenEffective
                 }
             }
+            val weekExams = remember(scheduleExams, week, semesterStart) {
+                scheduleExams.mapNotNull { placeScheduleExam(it, semesterStart) }.filter { it.week == week }
+            }
             // 配色索引基于完整周课表（含被隐藏的课）：隐藏/恢复/切换开关不影响其他课的取色位置
             val colorIdx = remember(weekCoursesAll) {
                 weekCoursesAll
@@ -533,7 +444,7 @@ private fun ScheduleGrid(
                     .mapIndexed { i, c -> c.kch to i }
                     .toMap()
             }
-            val placements = remember(weekCourses) { computeCoursePlacements(weekCourses) }
+            val placements = remember(weekCourses, weekExams) { computeGridPlacements(weekCourses, weekExams) }
             // 换周回到顶部：每页在“停稳在本页”与否变化时重建滚动状态（初始 0）。
             // 关键：不用 rememberScrollState（其内部 rememberSaveable 会被 Pager 存档/恢复旧滚动位置）。
             // 滑动过程中本页保持原状态不打断；滑出停稳后重建时本页已在屏外，无视觉跳变。
@@ -553,6 +464,7 @@ private fun ScheduleGrid(
                 onHide = onHideCourse,
                 onUnhide = onUnhideCourse,
                 onUnhideAll = onUnhideCourseAll,
+                onRemoveExam = onRemoveExam,
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -560,8 +472,8 @@ private fun ScheduleGrid(
 }
 
 /**
- * 单周网格：背景行层 + 课程卡片层（共享 scrollState 锁步滚动）。
- * 课程卡片按 (星期, 起始槽位) 绝对定位，高度 = 跨节数 × 行距。
+ * 单周网格：背景行层 + 课程/考试卡片层（共享 scrollState 锁步滚动）。
+ * 卡片按 (星期, 起始槽位) 绝对定位，高度 = 跨节数 × 行距。
  * 长按自定义课程弹出 编辑/删除 菜单，删除需二次确认。
  */
 @Composable
@@ -569,7 +481,7 @@ private fun GridPage(
     showNoon: Boolean,
     /** 已隐藏课程的可见度动画值（0↔1），由外层 ScheduleGrid 统一驱动 */
     hiddenF: Float,
-    placements: Map<Pair<Int, Int>, List<CoursePlacement>>,
+    placements: List<GridPlacement>,
     /** kch -> 周内轮换配色索引（基于完整周课表，隐藏课不影响其他课取色） */
     colorIdx: Map<String, Int>,
     scrollState: ScrollState,
@@ -582,9 +494,11 @@ private fun GridPage(
     onHide: (CourseEntity, Set<Int>) -> Unit,
     onUnhide: (CourseEntity, Set<Int>) -> Unit,
     onUnhideAll: (CourseEntity) -> Unit,
+    onRemoveExam: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var menuCourse by remember { mutableStateOf<CourseEntity?>(null) }
+    var menuExam by remember { mutableStateOf<ScheduleExamEntity?>(null) }
     var confirmDelete by remember { mutableStateOf<CourseEntity?>(null) }
     var hideTarget by remember { mutableStateOf<CourseEntity?>(null) }
     var unhideTarget by remember { mutableStateOf<CourseEntity?>(null) }
@@ -683,58 +597,129 @@ private fun GridPage(
                     .height(contentH)
                     .clipToBounds()
             ) {
-                // 渲染可见槽位内的课程；午间课收起时其课程随区块一起收起裁剪。
-                // 扁平化遍历（不按格嵌套）：所有课程块同为 Box 的直接子级 key 组，
-                // 隐藏课让位导致位置前移时 key(kch) 仍能匹配上，动画状态不丢
-                placements.values.flatten().forEach { p ->
+                // 渲染可见槽位内的课程与考试；午间课收起时其内容随区块一起收起裁剪。
+                // 扁平化遍历（不按格嵌套）：所有卡片同为 Box 的直接子级 key 组，
+                // 隐藏课让位导致位置前移时 key 仍能匹配上，动画状态不丢
+                placements.forEach { p ->
                     val day = p.day
                     run {
-                        val (s, e) = p.course.sectionRange()
+                        val s = p.item.startSlot
+                        val e = p.item.endSlot
                         val visible = (s..e).filter { it !in NOON_SLOTS || noonF > 0.01f }
                         if (visible.isEmpty()) return@run
                         val top = visible.first()
                         val cellW = dayW / p.colCount
-                        // 本周该课是否被隐藏（0 = 全部周）
-                        val hiddenNow = hiddenMap[p.course.kch]?.let { 0 in it || week in it } == true
-                        // 隐藏开关关闭时彻底不渲染（渐隐到接近 0 后移除，动画过程可见）
-                        if (hiddenNow && hiddenF <= 0.01f) return@run
-                        // key(kch)：仅为 LaunchedEffect 提供稳定作用域；
-                        // 动画值本身活在 cellAnims（组合外），布局让位/恢复时从当前值平滑过渡
                         val targetX = SECTION_LABEL_WIDTH + GRID_H_PADDING + dayW * (day - 1) + cellW * p.col
-                        val anim = cellAnims.getOrPut(p.course.kch) { CellAnim(targetX, cellW) }
-                        key(p.course.kch) {
-                            LaunchedEffect(targetX) { anim.x.animateTo(targetX, CELL_LAYOUT_SPRING) }
-                            LaunchedEffect(cellW) { anim.w.animateTo(cellW, CELL_LAYOUT_SPRING) }
-                            CourseCell(
-                                course = p.course,
-                                accent = run {
-                                    val c = parseColor(p.course.color)
-                                    if (c != null) c else WEEK_PALETTE[(colorIdx[p.course.kch] ?: 0) % WEEK_PALETTE.size]
-                                },
-                                modifier = Modifier
-                                    .offset {
-                                        IntOffset(
-                                            anim.x.value.roundToPx(),
-                                            (rowOffsetY(top, noonF) + 1.dp).roundToPx(),
-                                        )
-                                    }
-                                    .width(anim.w.value)
-                                    .height(rowSpanH(visible.first(), visible.last(), noonF) - 2.dp)
-                                    .clipToBounds()
-                                    // 午间课槽位上的课程卡片随区块展开度渐显/收起
-                                    .then(if (top in NOON_SLOTS) Modifier.alpha(noonF) else Modifier),
-                                tag = when {
-                                    hiddenNow -> "[已隐藏]"
-                                    p.course.isCustom -> "[我]"
-                                    else -> null
-                                },
-                                cellAlpha = if (hiddenNow) 0.4f * hiddenF else 1f,
-                                onClick = { menuCourse = p.course },
-                                onLongPress = { menuCourse = p.course },
-                            )
+                        val itemKey = p.item.key
+                        when (val item = p.item) {
+                            is GridItem.Course -> {
+                                // 本周该课是否被隐藏（0 = 全部周）
+                                val hiddenNow = hiddenMap[item.entity.kch]?.let { 0 in it || week in it } == true
+                                // 隐藏开关关闭时彻底不渲染（渐隐到接近 0 后移除，动画过程可见）
+                                if (hiddenNow && hiddenF <= 0.01f) return@run
+                                val anim = cellAnims.getOrPut(itemKey) { CellAnim(targetX, cellW) }
+                                key(itemKey) {
+                                    LaunchedEffect(targetX) { anim.x.animateTo(targetX, CELL_LAYOUT_SPRING) }
+                                    LaunchedEffect(cellW) { anim.w.animateTo(cellW, CELL_LAYOUT_SPRING) }
+                                    CourseCell(
+                                        course = item.entity,
+                                        accent = run {
+                                            val c = parseColor(item.entity.color)
+                                            if (c != null) c else WEEK_PALETTE[(colorIdx[item.entity.kch] ?: 0) % WEEK_PALETTE.size]
+                                        },
+                                        modifier = Modifier
+                                            .offset {
+                                                IntOffset(
+                                                    anim.x.value.roundToPx(),
+                                                    (rowOffsetY(top, noonF) + 1.dp).roundToPx(),
+                                                )
+                                            }
+                                            .width(anim.w.value)
+                                            .height(rowSpanH(visible.first(), visible.last(), noonF) - 2.dp)
+                                            .clipToBounds()
+                                            .then(if (top in NOON_SLOTS) Modifier.alpha(noonF) else Modifier),
+                                        tag = when {
+                                            hiddenNow -> "[已隐藏]"
+                                            item.entity.isCustom -> "[我]"
+                                            else -> null
+                                        },
+                                        cellAlpha = if (hiddenNow) 0.4f * hiddenF else 1f,
+                                        onClick = { menuCourse = item.entity },
+                                        onLongPress = { menuCourse = item.entity },
+                                    )
+                                }
+                            }
+                            is GridItem.Exam -> {
+                                val anim = cellAnims.getOrPut(itemKey) { CellAnim(targetX, cellW) }
+                                key(itemKey) {
+                                    LaunchedEffect(targetX) { anim.x.animateTo(targetX, CELL_LAYOUT_SPRING) }
+                                    LaunchedEffect(cellW) { anim.w.animateTo(cellW, CELL_LAYOUT_SPRING) }
+                                    ExamScheduleCell(
+                                        exam = item.placed.exam,
+                                        modifier = Modifier
+                                            .offset {
+                                                IntOffset(
+                                                    anim.x.value.roundToPx(),
+                                                    (rowOffsetY(top, noonF) + 1.dp).roundToPx(),
+                                                )
+                                            }
+                                            .width(anim.w.value)
+                                            .height(rowSpanH(visible.first(), visible.last(), noonF) - 2.dp)
+                                            .clipToBounds()
+                                            .then(if (top in NOON_SLOTS) Modifier.alpha(noonF) else Modifier),
+                                        onClick = { menuExam = item.placed.exam },
+                                    )
+                                }
+                            }
                         }
+                    }
                 }
             }
+        }
+
+        menuExam?.let { ex ->
+            AlertDialog(
+                onDismissRequest = { menuExam = null },
+                title = { Text("考试安排", style = MaterialTheme.typography.titleMedium) },
+                text = {
+                    Column(
+                        Modifier.padding(top = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            "科目：${ex.kcmc}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            "时间：${ex.ksrq}  ${ex.kskssj} – ${ex.ksjssj}",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        val displayLocation = formatScheduleExamLocation(ex.location).ifBlank { "地点待定" }
+                        Text(
+                            "地点：$displayLocation",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        ex.kspcmc?.takeIf { it.isNotBlank() }?.let {
+                            Text("批次/备注：$it", style = MaterialTheme.typography.bodyMedium)
+                        }
+                        ex.ksxz?.takeIf { it.isNotBlank() }?.let {
+                            Text("考试性质：$it", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { menuExam = null }) { Text("关闭") }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            menuExam = null
+                            onRemoveExam(ex.id)
+                        },
+                    ) { Text("从课表移除", color = MaterialTheme.colorScheme.error) }
+                },
+            )
         }
 
         // 课程菜单：单击/长按课程弹出。自定义课程含 编辑/删除，正式课程只读。
@@ -841,7 +826,6 @@ private fun GridPage(
             )
         }
     }
-}
 }
 
 /**
@@ -1137,6 +1121,117 @@ private fun CourseCell(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * 考试块（与实心课程色块明确区分）：
+ * 浅红 errorContainer 底色 + 左侧 3dp 实线色条 + 1dp 虚线边框 + 顶部「考试」徽标，
+ * 显示科目名称、时间与地点。
+ */
+@Composable
+private fun ExamScheduleCell(
+    exam: ScheduleExamEntity,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val bg = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f)
+    val accent = MaterialTheme.colorScheme.error
+    val fg = MaterialTheme.colorScheme.onErrorContainer
+    val onAccent = MaterialTheme.colorScheme.onError
+    Box(
+        modifier = modifier
+            .padding(2.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .drawBehind {
+                val r = 6.dp.toPx()
+                val strokePx = 1.dp.toPx()
+                val barW = 3.dp.toPx()
+                drawRoundRect(
+                    color = accent,
+                    topLeft = Offset(strokePx / 2f, strokePx / 2f),
+                    size = Size(size.width - strokePx, size.height - strokePx),
+                    cornerRadius = CornerRadius(r, r),
+                    style = Stroke(
+                        width = strokePx,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
+                    ),
+                )
+                drawRect(
+                    color = accent,
+                    topLeft = Offset.Zero,
+                    size = Size(barW, size.height),
+                )
+            }
+            .clickable(onClick = onClick)
+            .padding(start = 5.dp, end = 2.dp, top = 3.dp, bottom = 3.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Box(
+                Modifier
+                    .background(accent, RoundedCornerShape(3.dp))
+                    .padding(horizontal = 3.dp, vertical = 0.5.dp),
+            ) {
+                Text(
+                    "考试",
+                    fontSize = 8.sp,
+                    lineHeight = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = onAccent,
+                    maxLines = 1,
+                )
+            }
+            Text(
+                exam.kcmc,
+                fontSize = 11.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = fg,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    exam.kskssj,
+                    fontSize = 9.5.sp,
+                    lineHeight = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = accent,
+                    maxLines = 1,
+                )
+                Text(
+                    "~",
+                    fontSize = 9.5.sp,
+                    lineHeight = 7.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = accent,
+                    maxLines = 1,
+                )
+                Text(
+                    exam.ksjssj,
+                    fontSize = 9.5.sp,
+                    lineHeight = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = accent,
+                    maxLines = 1,
+                )
+            }
+            val displayLocation = remember(exam.location) { formatScheduleExamLocation(exam.location) }
+            if (displayLocation.isNotBlank()) {
+                Text(
+                    displayLocation,
+                    fontSize = 9.5.sp,
+                    lineHeight = 10.sp,
+                    color = fg.copy(alpha = 0.88f),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

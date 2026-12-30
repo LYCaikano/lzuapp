@@ -79,15 +79,52 @@ interface HiddenCourseDao {
     suspend fun deleteAll()
 }
 
+@Dao
+interface ExamDao {
+    @Query("SELECT * FROM local_exams ORDER BY ksrq, kskssj, createdAt")
+    fun observeLocalExams(): Flow<List<LocalExamEntity>>
+
+    @Upsert
+    suspend fun upsertLocalExam(exam: LocalExamEntity)
+
+    @Query("DELETE FROM local_exams WHERE id = :id")
+    suspend fun deleteLocalExam(id: String)
+
+    @Query("DELETE FROM local_exams")
+    suspend fun deleteAllLocalExams()
+
+    @Query("SELECT * FROM schedule_exams ORDER BY ksrq, kskssj")
+    fun observeScheduleExams(): Flow<List<ScheduleExamEntity>>
+
+    @Query("SELECT * FROM schedule_exams WHERE id = :id")
+    suspend fun getScheduleExamById(id: String): ScheduleExamEntity?
+
+    @Upsert
+    suspend fun upsertScheduleExams(exams: List<ScheduleExamEntity>)
+
+    @Query("DELETE FROM schedule_exams WHERE id = :id")
+    suspend fun deleteScheduleExam(id: String)
+
+    @Query("DELETE FROM schedule_exams")
+    suspend fun deleteAllScheduleExams()
+}
+
 @Database(
-    entities = [CourseEntity::class, SemesterEntity::class, HiddenCourseEntity::class],
-    version = 4,
+    entities = [
+        CourseEntity::class,
+        SemesterEntity::class,
+        HiddenCourseEntity::class,
+        LocalExamEntity::class,
+        ScheduleExamEntity::class,
+    ],
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun courseDao(): CourseDao
     abstract fun semesterDao(): SemesterDao
     abstract fun hiddenCourseDao(): HiddenCourseDao
+    abstract fun examDao(): ExamDao
 
     companion object {
         /** v1 -> v2：courses 表新增 createUserId 列（服务端自定义课识别） */
@@ -110,6 +147,27 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE courses ADD COLUMN retainedAfterMerge INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** v4 -> v5：新增 local_exams（自添考试）和 schedule_exams（导入课表的考试块） */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `local_exams` (" +
+                        "`id` TEXT NOT NULL, `kcmc` TEXT NOT NULL, `ksrq` TEXT NOT NULL, " +
+                        "`kskssj` TEXT NOT NULL, `ksjssj` TEXT NOT NULL, `xqmc` TEXT, " +
+                        "`jxlmc` TEXT, `jsmc` TEXT, `zwh` TEXT, `kcb` TEXT, " +
+                        "`kspcmc` TEXT, `ksxz` TEXT, `createdAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `schedule_exams` (" +
+                        "`id` TEXT NOT NULL, `kcmc` TEXT NOT NULL, `ksrq` TEXT NOT NULL, " +
+                        "`kskssj` TEXT NOT NULL, `ksjssj` TEXT NOT NULL, `location` TEXT NOT NULL, " +
+                        "`kcb` TEXT, `kspcmc` TEXT, `ksxz` TEXT, `importedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))",
+                )
             }
         }
     }

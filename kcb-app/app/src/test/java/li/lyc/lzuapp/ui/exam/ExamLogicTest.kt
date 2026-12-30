@@ -3,7 +3,15 @@ package li.lyc.lzuapp.ui.exam
 import kotlinx.coroutines.test.runTest
 import li.lyc.lzuapp.data.api.LzuApi
 import li.lyc.lzuapp.data.api.model.ExamRecord
+import li.lyc.lzuapp.data.db.CourseEntity
+import li.lyc.lzuapp.data.db.LocalExamEntity
+import li.lyc.lzuapp.data.db.ScheduleExamEntity
 import li.lyc.lzuapp.ui.apps.AppCatalog
+import li.lyc.lzuapp.ui.schedule.GridItem
+import li.lyc.lzuapp.ui.schedule.computeGridPlacements
+import li.lyc.lzuapp.ui.schedule.formatScheduleExamLocation
+import li.lyc.lzuapp.ui.schedule.mapExamTimeToSlotRange
+import li.lyc.lzuapp.ui.schedule.placeScheduleExam
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
@@ -94,6 +102,35 @@ class ExamLogicTest {
     }
 
     @Test
+    fun stripsCampusFromScheduleExamLocationOnly() {
+        assertEquals("天山堂C302 · 18座", formatScheduleExamLocation("榆中校区 · 天山堂C302 · 18座"))
+        assertEquals("杏林楼 · 201", formatScheduleExamLocation("城关校区 · 杏林楼 · 201"))
+        assertEquals("飞云楼 · 201", formatScheduleExamLocation("城关校区西区 · 飞云楼 · 201"))
+        assertEquals("杏林楼 · 201", formatScheduleExamLocation("城关东区 · 杏林楼 · 201"))
+        assertEquals("天山堂C302", formatScheduleExamLocation("榆中校区天山堂C302"))
+        assertEquals("天山堂C302 · 18座", formatScheduleExamLocation("天山堂C302 · 18座"))
+        assertEquals("地点待定", formatScheduleExamLocation("地点待定"))
+
+        val record = ExamRecord(
+            kcmc = "操作系统",
+            ksrq = "2027-01-12",
+            kskssj = "08:30",
+            ksjssj = "10:30",
+            xqmc = "榆中校区",
+            jxlmc = "天山堂",
+            jsmc = "天山堂C302",
+            zwh = "18",
+        )
+        val item = buildExamItems(
+            records = listOf(record),
+            today = LocalDate.of(2026, 12, 30),
+            nowTime = LocalTime.of(9, 0),
+        ).single()
+        assertEquals("榆中校区 · 天山堂C302 · 18座", item.locationText)
+        assertEquals("天山堂C302 · 18座", item.toScheduleExamOrNull()!!.location)
+    }
+
+    @Test
     fun buildExamItemsClassifiesAndSortsByPhaseAndDate() {
         val today = LocalDate.of(2026, 12, 30)
         val now = LocalTime.of(9, 0)
@@ -122,5 +159,108 @@ class ExamLogicTest {
             listOf("mail", "grade", "eval", "dorm", "net", "exam", "elec", "service_time"),
             normalized,
         )
+    }
+
+    @Test
+    fun validateExamFormEnforcesRequiredFieldsAndNormalizesOptionalFields() {
+        assertTrue(validateExamForm(ExamFormInput("", "2026-12-30", "08:30", "10:30", "天山堂C302")) is ExamFormValidation.Invalid)
+        assertTrue(validateExamForm(ExamFormInput("操作系统", "坏日期", "08:30", "10:30", "天山堂C302")) is ExamFormValidation.Invalid)
+        assertTrue(validateExamForm(ExamFormInput("操作系统", "2026-12-30", "08:30", "bad", "天山堂C302")) is ExamFormValidation.Invalid)
+        assertTrue(validateExamForm(ExamFormInput("操作系统", "2026-12-30", "10:30", "10:30", "天山堂C302")) is ExamFormValidation.Invalid)
+        assertTrue(validateExamForm(ExamFormInput("操作系统", "2026-12-30", "10:30", "08:30", "天山堂C302")) is ExamFormValidation.Invalid)
+        assertTrue(validateExamForm(ExamFormInput("操作系统", "2026-12-30", "08:30", "10:30", "   ")) is ExamFormValidation.Invalid)
+
+        val requiredOnly = validateExamForm(
+            ExamFormInput(" 操作系统 ", "2026/12/30", "8:30", "10:30", " 天山堂C302 "),
+        ) as ExamFormValidation.Valid
+        assertEquals("操作系统", requiredOnly.entity.kcmc)
+        assertEquals("2026-12-30", requiredOnly.entity.ksrq)
+        assertEquals("08:30", requiredOnly.entity.kskssj)
+        assertEquals("10:30", requiredOnly.entity.ksjssj)
+        assertEquals("天山堂C302", requiredOnly.entity.jsmc)
+        assertNull(requiredOnly.entity.xqmc)
+        assertNull(requiredOnly.entity.zwh)
+
+        val full = validateExamForm(
+            ExamFormInput(
+                kcmc = "编译原理",
+                ksrq = "20270105",
+                kskssj = "14:30",
+                ksjssj = "16:30",
+                jsmc = "C201",
+                xqmc = "榆中校区",
+                jxlmc = "天山堂",
+                zwh = "12",
+                ksxz = "正常考试",
+                kspcmc = "期末",
+            ),
+            editId = "fixed-id",
+            createdAt = 123L,
+        ) as ExamFormValidation.Valid
+        assertEquals("fixed-id", full.entity.id)
+        assertEquals(123L, full.entity.createdAt)
+        assertEquals("榆中校区", full.entity.xqmc)
+        assertEquals("天山堂", full.entity.jxlmc)
+        assertEquals("12", full.entity.zwh)
+        assertEquals("正常考试", full.entity.ksxz)
+        assertEquals("期末", full.entity.kspcmc)
+    }
+
+    @Test
+    fun mapsExamTimesToScheduleSlotsAndPlacesAlongsideCourses() {
+        assertEquals(1 to 2, mapExamTimeToSlotRange(LocalTime.of(8, 30), LocalTime.of(10, 30)))
+        assertEquals(1 to 3, mapExamTimeToSlotRange(LocalTime.of(9, 0), LocalTime.of(11, 0)))
+        assertEquals(7 to 8, mapExamTimeToSlotRange(LocalTime.of(14, 30), LocalTime.of(16, 30)))
+        assertEquals(11 to 13, mapExamTimeToSlotRange(LocalTime.of(19, 0), LocalTime.of(21, 0)))
+        assertEquals(1 to 1, mapExamTimeToSlotRange(LocalTime.of(7, 0), LocalTime.of(8, 0)))
+        assertEquals(14 to 14, mapExamTimeToSlotRange(LocalTime.of(22, 40), LocalTime.of(23, 30)))
+
+        val exam = ScheduleExamEntity(
+            id = "e1",
+            kcmc = "操作系统",
+            ksrq = "2027-01-12",
+            kskssj = "08:30",
+            ksjssj = "10:30",
+            location = "榆中校区 · 天山堂C302",
+        )
+        // 2026-09-07 为第 1 周周一 -> 2027-01-12 为第 19 周周二
+        val placed = placeScheduleExam(exam, "20260907")!!
+        assertEquals(19, placed.week)
+        assertEquals(2, placed.day)
+        assertEquals(1, placed.startSlot)
+        assertEquals(2, placed.endSlot)
+        assertNull(placeScheduleExam(exam, "2027-02-01"))
+
+        val overlapCourse = CourseEntity(kch = "c1", kcmc = "高数", skxql = 2, jc = "11000000000000")
+        val otherDayExam = placed.copy(exam = exam.copy(id = "e2"), day = 4)
+        val grid = computeGridPlacements(listOf(overlapCourse), listOf(placed, otherDayExam))
+        val c1 = grid.first { it.item is GridItem.Course }
+        val e1 = grid.first { it.item is GridItem.Exam && it.item.key == "exam:e1" }
+        val e2 = grid.first { it.item is GridItem.Exam && it.item.key == "exam:e2" }
+        assertEquals(2, c1.colCount)
+        assertEquals(2, e1.colCount)
+        assertTrue(c1.col != e1.col)
+        assertEquals(1, e2.colCount)
+
+        // 验证本地考试与已导入标记合入列表
+        val local = LocalExamEntity(
+            id = "L1",
+            kcmc = "自添测试",
+            ksrq = "2026-12-31",
+            kskssj = "14:30",
+            ksjssj = "16:30",
+            jsmc = "秦岭堂A101",
+        )
+        val merged = buildExamItems(
+            records = emptyList(),
+            today = LocalDate.of(2026, 12, 30),
+            nowTime = LocalTime.of(9, 0),
+            localExams = listOf(local),
+            importedIds = setOf("local:L1"),
+        )
+        assertEquals(1, merged.size)
+        assertTrue(merged[0].isLocal)
+        assertTrue(merged[0].inSchedule)
+        assertEquals("明天", merged[0].badgeText)
     }
 }

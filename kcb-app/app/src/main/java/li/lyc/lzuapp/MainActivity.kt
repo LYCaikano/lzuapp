@@ -114,7 +114,9 @@ class MainActivity : ComponentActivity() {
                 // 与课表页共享同一个 Activity 作用域 ViewModel（init 中触发静默更新）
                 val scheduleVm: ScheduleViewModel = viewModel(
                     factory = remember(container) {
-                        viewModelFactory { ScheduleViewModel(container.repository, container.authStore) }
+                        viewModelFactory {
+                            ScheduleViewModel(container.repository, container.authStore, container.database.examDao())
+                        }
                     },
                 )
                 val updateVm: UpdateViewModel = viewModel(
