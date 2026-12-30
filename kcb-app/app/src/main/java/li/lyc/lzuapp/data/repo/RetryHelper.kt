@@ -2,6 +2,7 @@ package li.lyc.lzuapp.data.repo
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import li.lyc.lzuapp.data.api.ApiException
 import java.io.IOException
 
 /**
@@ -48,5 +49,27 @@ internal suspend fun <T> executeWithRetry(
             }
             return Result.failure(e)
         }
+    }
+}
+
+/**
+ * 复用课表 eusp access_token 的读操作执行器：
+ * token 被服务端拒绝（10004）时强制续约重试一次；网络错误最多重试 2 次（间隔 500ms）。
+ */
+internal suspend fun <T> executeWithEuspToken(
+    courseRepo: CourseRepository,
+    block: suspend (String) -> T,
+): Result<T> {
+    var forcedToken: String? = null
+    return executeWithRetry(
+        retryOnNetwork = true,
+        isAuthError = { it is ApiException && it.message?.startsWith("10004") == true },
+        onAuthError = {
+            forcedToken = courseRepo.forceAccessToken().getOrThrow()
+        },
+    ) {
+        val token = forcedToken?.also { forcedToken = null }
+            ?: courseRepo.validAccessToken().getOrThrow()
+        block(token)
     }
 }

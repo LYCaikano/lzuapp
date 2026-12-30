@@ -12,6 +12,7 @@ import kotlinx.serialization.json.buildJsonObject
 import li.lyc.lzuapp.data.api.model.AccessTokenData
 import li.lyc.lzuapp.data.api.model.AddCourseRequest
 import li.lyc.lzuapp.data.api.model.CourseData
+import li.lyc.lzuapp.data.api.model.ExamRecord
 import li.lyc.lzuapp.data.api.model.GatewayResponse
 import li.lyc.lzuapp.data.api.model.GradeRecord
 import li.lyc.lzuapp.data.api.model.LoginData
@@ -37,12 +38,18 @@ import java.util.concurrent.TimeUnit
  *   accessTokenBySt -> access_token (120s, 仅可兑换一次)
  *   API 请求带 Authorization + Cookie: eusp_token
  */
-class LzuApi(private val client: OkHttpClient = defaultClient()) {
+class LzuApi(
+    private val client: OkHttpClient = defaultClient(),
+    private val appServiceUrl: String = APPSERVICE,
+    private val serviceTimeUrl: String = SERVICE_TIME_URL,
+) {
 
     companion object {
         const val GATEWAY = "https://gateway.lzu.edu.cn:9000"
         const val APPSERVICE = "https://appservice.lzu.edu.cn/api"
         const val SERVICE_URL = "https://gateway.lzu.edu.cn:9000/auth/token/logout"
+        const val SERVICE_TIME_URL = "https://appservice.lzu.edu.cn/lzu-web-service_time_h5/"
+        const val MAX_SERVICE_TIME_HTML_BYTES = 512 * 1024L
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -152,7 +159,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
     /** ST 兑换 access_token（120s 有效，仅可兑换一次） */
     suspend fun accessTokenBySt(st: String): Result<AccessTokenData> =
         withContext(Dispatchers.IO) {
-            val url = "$APPSERVICE/auth/token/accessTokenBySt?st=${encode(st)}&service=${encode(SERVICE_URL)}"
+            val url = "$appServiceUrl/auth/token/accessTokenBySt?st=${encode(st)}&service=${encode(SERVICE_URL)}"
             val request = Request.Builder().url(url).get().build()
             executeGateway<AccessTokenData>(request, errPrefix = "accessTokenBySt: ").map { gw ->
                 gw.data ?: throw ApiException("accessTokenBySt: empty data")
@@ -202,7 +209,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
     suspend fun getWeekCourses(token: String, zc: Int, qsbz: Int = 0): Result<List<CourseData>> =
         withContext(Dispatchers.IO) {
             val request = Request.Builder()
-                .url("$APPSERVICE/lzu-teaching-research/kcb/getZdyCourse?zc=$zc&qsbz=$qsbz")
+                .url("$appServiceUrl/lzu-teaching-research/kcb/getZdyCourse?zc=$zc&qsbz=$qsbz")
                 .get()
                 .header("Authorization", token)
                 .header("Cookie", "eusp_token=$token")
@@ -232,6 +239,55 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
             ).map { gw -> gw.data.orEmpty().values.flatten() }
         }
 
+    // ---------- 考试安排（ksap 命名空间，认证同课表/成绩） ----------
+
+    /**
+     * 考试安排：GET /lzu-teaching-research/ksap/bksksap（无 Content-Type 头，与官方 H5/PC 一致）。
+     * errPrefix 留空以保持 10004 错误码在 message 开头，供 executeWithEuspToken 识别并续约。
+     */
+    suspend fun getExamSchedule(token: String): Result<List<ExamRecord>> =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url("$appServiceUrl/lzu-teaching-research/ksap/bksksap")
+                .get()
+                .header("Authorization", token)
+                .header("Cookie", "eusp_token=$token")
+                .build()
+            executeGateway<List<ExamRecord>>(request).map { it.data.orEmpty() }
+        }
+
+    // ---------- 服务时间（公开静态 HTML，无需登录） ----------
+
+    /** 拉取服务时间 H5 页面 HTML 及 Last-Modified 头（限制最大 512KB 防异常响应撑爆内存） */
+    suspend fun getServiceTimeHtml(): Result<ServiceTimePageRaw> =
+        withContext(Dispatchers.IO) {
+            runSuspendCatching {
+                val request = Request.Builder()
+                    .url(serviceTimeUrl)
+                    .get()
+                    .build()
+                client.newDebugTlsCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) throw ApiException("HTTP ${resp.code}")
+                    val body = resp.body ?: throw ApiException("服务时间页面为空")
+                    if (body.contentLength() > MAX_SERVICE_TIME_HTML_BYTES) {
+                        throw ApiException("服务时间页面体积超出限制")
+                    }
+                    val source = body.source()
+                    if (source.request(MAX_SERVICE_TIME_HTML_BYTES + 1)) {
+                        throw ApiException("服务时间页面体积超出限制")
+                    }
+                    val bytes = source.readByteArray()
+                    if (bytes.size > MAX_SERVICE_TIME_HTML_BYTES) {
+                        throw ApiException("服务时间页面体积超出限制")
+                    }
+                    ServiceTimePageRaw(
+                        html = bytes.toString(Charsets.UTF_8),
+                        lastModified = resp.header("Last-Modified")?.trim()?.ifBlank { null },
+                    )
+                }
+            }
+        }
+
     /**
      * 邮箱跳转（appMail 卡片）：返回 Coremail 手机端带 sid 的完整 URL。
      * 注意：响应是裸字符串（非 GatewayResponse JSON），sid 短时效，拿到即用。
@@ -240,7 +296,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
         withContext(Dispatchers.IO) {
             runSuspendCatching {
                 val request = Request.Builder()
-                    .url("$APPSERVICE/eusp-email-server/service/mail/getJumpMenu")
+                    .url("$appServiceUrl/eusp-email-server/service/mail/getJumpMenu")
                     .post("""{"data":{}}""".toRequestBody(mediaType))
                     .header("Authorization", token)
                     .header("Cookie", "eusp_token=$token")
@@ -336,7 +392,7 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
         body: String,
     ): Result<GatewayResponse<T>> {
         val request = Request.Builder()
-            .url(APPSERVICE + path)
+            .url(appServiceUrl + path)
             .post(body.toRequestBody(mediaType))
             .header("Authorization", token)
             .header("Cookie", "eusp_token=$token")
@@ -344,5 +400,10 @@ class LzuApi(private val client: OkHttpClient = defaultClient()) {
         return executeGateway(request)
     }
 }
+
+data class ServiceTimePageRaw(
+    val html: String,
+    val lastModified: String? = null,
+)
 
 class ApiException(message: String) : Exception(message)

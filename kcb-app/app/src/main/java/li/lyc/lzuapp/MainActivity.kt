@@ -49,6 +49,7 @@ import li.lyc.lzuapp.ui.apps.AppsScreen
 import li.lyc.lzuapp.ui.dorm.DormScreen
 import li.lyc.lzuapp.ui.dorm.DormViewModel
 import li.lyc.lzuapp.ui.eval.EvalScreen
+import li.lyc.lzuapp.ui.exam.ExamScreen
 import li.lyc.lzuapp.ui.grade.GradeScreen
 import li.lyc.lzuapp.ui.login.AGREEMENT_VERSION
 import li.lyc.lzuapp.ui.login.LoginScreen
@@ -59,6 +60,7 @@ import li.lyc.lzuapp.ui.profile.ProfileScreen
 import li.lyc.lzuapp.ui.schedule.CourseSyncDialog
 import li.lyc.lzuapp.ui.schedule.ScheduleScreen
 import li.lyc.lzuapp.ui.schedule.ScheduleViewModel
+import li.lyc.lzuapp.ui.servicetime.ServiceTimeScreen
 import li.lyc.lzuapp.ui.update.UpdateDialogHost
 import li.lyc.lzuapp.ui.update.UpdateViewModel
 import li.lyc.lzuapp.ui.ykt.BillScreen
@@ -96,12 +98,14 @@ class MainActivity : ComponentActivity() {
                 var editCourse by remember { mutableStateOf<CourseEntity?>(null) }
                 var showYktBill by remember { mutableStateOf(false) }
                 var showYktRecharge by remember { mutableStateOf(false) }
-                // 「应用」聚合页的子页面（查寝/校园网/成绩/邮箱/评教；宿舍电费是独立 Activity 见 onOpenElec）
+                // 「应用」聚合页的子页面（查寝/校园网/成绩/考试/邮箱/评教/服务时间；宿舍电费是独立 Activity 见 onOpenElec）
                 var showDorm by remember { mutableStateOf(false) }
                 var showNet by remember { mutableStateOf(false) }
                 var showGrade by remember { mutableStateOf(false) }
+                var showExam by remember { mutableStateOf(false) }
                 var showMail by remember { mutableStateOf(false) }
                 var showEval by remember { mutableStateOf(false) }
+                var showServiceTime by remember { mutableStateOf(false) }
                 var dormVmActivated by remember { mutableStateOf(false) }
                 var netVmActivated by remember { mutableStateOf(false) }
                 var netAutoLoginSynced by remember { mutableStateOf(false) }
@@ -181,13 +185,15 @@ class MainActivity : ComponentActivity() {
                     showYktBill = false
                     showYktRecharge = false
                 }
-                // 「应用」子页面返回（查寝/校园网/成绩/邮箱/评教；邮箱与评教内部层级由各自的 BackHandler 优先接管）
-                BackHandler(enabled = showDorm || showNet || showGrade || showMail || showEval) {
+                // 「应用」子页面返回（邮箱与评教内部层级由各自的 BackHandler 优先接管）
+                BackHandler(enabled = showDorm || showNet || showGrade || showExam || showMail || showEval || showServiceTime) {
                     showDorm = false
                     showNet = false
                     showGrade = false
+                    showExam = false
                     showMail = false
                     showEval = false
+                    showServiceTime = false
                 }
 
                 when {
@@ -248,6 +254,11 @@ class MainActivity : ComponentActivity() {
                                 onBack = { showGrade = false },
                                 modifier = Modifier.navigationBarsPadding(),
                             )
+                            showExam -> ExamScreen(
+                                repository = container.examRepository,
+                                onBack = { showExam = false },
+                                modifier = Modifier.navigationBarsPadding(),
+                            )
                             showMail -> MailScreen(
                                 repository = container.mailRepository,
                                 onBack = { showMail = false },
@@ -256,6 +267,11 @@ class MainActivity : ComponentActivity() {
                             showEval -> EvalScreen(
                                 repository = container.evalRepository,
                                 onBack = { showEval = false },
+                                modifier = Modifier.navigationBarsPadding(),
+                            )
+                            showServiceTime -> ServiceTimeScreen(
+                                repository = container.serviceTimeRepository,
+                                onBack = { showServiceTime = false },
                                 modifier = Modifier.navigationBarsPadding(),
                             )
                             showAddCourse -> {
@@ -333,8 +349,10 @@ class MainActivity : ComponentActivity() {
                                                 showNet = true
                                             },
                                             onOpenGrade = { showGrade = true },
+                                            onOpenExam = { showExam = true },
                                             onOpenMail = { showMail = true },
                                             onOpenEval = { showEval = true },
+                                            onOpenServiceTime = { showServiceTime = true },
                                             onOpenElec = {
                                                 startActivity(Intent(this@MainActivity, ElecActivity::class.java))
                                             },

@@ -138,6 +138,39 @@ data class GradeRecord(
     val rybh: String? = null,
 )
 
+// ---------- 考试安排（ksap 命名空间，认证同课表/成绩） ----------
+
+/** 一条考试安排记录（GET /lzu-teaching-research/ksap/bksksap） */
+@Serializable
+data class ExamRecord(
+    /** 学年，如 "2026" */
+    val xn: String? = null,
+    /** 学期名，如 "秋季学期" */
+    val xq: String? = null,
+    /** 课程名称 */
+    val kcmc: String? = null,
+    /** 课程/考场编号 */
+    val kcb: String? = null,
+    /** 考试批次名称（PC 端展示字段，可选） */
+    val kspcmc: String? = null,
+    /** 考试日期（如 "2026-01-12"） */
+    val ksrq: String? = null,
+    /** 考试开始时间（如 "08:30"） */
+    val kskssj: String? = null,
+    /** 考试结束时间（如 "10:30"） */
+    val ksjssj: String? = null,
+    /** 考场所在校区，如 "榆中校区" */
+    val xqmc: String? = null,
+    /** 教学楼名称 */
+    val jxlmc: String? = null,
+    /** 教室名称 */
+    val jsmc: String? = null,
+    /** 座位号（可选扩展字段） */
+    val zwh: String? = null,
+    /** 考试性质（可选扩展字段） */
+    val ksxz: String? = null,
+)
+
 // ---------- 邮箱（Coremail hxphone JSON API，POST /coremail/s/?func=..&sid=..） ----------
 
 /** Coremail 响应壳：code 是字符串（"S_OK" 成功，"FA_" 前缀多为会话/权限问题） */

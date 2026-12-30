@@ -20,19 +20,8 @@ class GradeRepository(
         data class Err(val message: String) : GradeResult<Nothing>
     }
 
-    private suspend fun <T> withToken(block: suspend (String) -> T): GradeResult<T> {
-        var forcedToken: String? = null
-        return executeWithRetry(
-            retryOnNetwork = true,
-            isAuthError = { it is ApiException && it.message?.startsWith("10004") == true },
-            onAuthError = {
-                forcedToken = courseRepo.forceAccessToken().getOrThrow()
-            },
-        ) {
-            val token = forcedToken?.also { forcedToken = null }
-                ?: courseRepo.validAccessToken().getOrThrow()
-            block(token)
-        }.fold(
+    private suspend fun <T> withToken(block: suspend (String) -> T): GradeResult<T> =
+        executeWithEuspToken(courseRepo, block).fold(
             onSuccess = { GradeResult.Ok(it) },
             onFailure = { e ->
                 when (e) {
@@ -42,7 +31,6 @@ class GradeRepository(
                 }
             },
         )
-    }
 
     /** 网关 5xx（后端挂起/维护，如 wdcj 504 Gateway Timeout）转为可读提示 */
     private fun friendlyMessage(raw: String?): String? = when {

@@ -23,12 +23,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.EventNote
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.RateReview
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wifi
@@ -75,7 +77,7 @@ import kotlinx.coroutines.withContext
 import li.lyc.lzuapp.data.AuthStore
 import li.lyc.lzuapp.util.viewModelFactory
 
-/** 应用聚合页：低频功能（评教/查寝/校园网/成绩/电费/邮箱）的卡片入口 */
+/** 应用聚合页：低频功能（评教/查寝/校园网/成绩/考试/电费/邮箱/服务时间）的卡片入口 */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun AppsScreen(
@@ -83,9 +85,11 @@ fun AppsScreen(
     onOpenDorm: () -> Unit,
     onOpenNet: () -> Unit,
     onOpenGrade: () -> Unit,
+    onOpenExam: () -> Unit,
     onOpenMail: () -> Unit,
     onOpenElec: () -> Unit,
     onOpenEval: () -> Unit,
+    onOpenServiceTime: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val authState by authStore.state.collectAsStateWithLifecycle(initialValue = null)
@@ -246,8 +250,10 @@ fun AppsScreen(
                         "dorm" -> onOpenDorm
                         "net" -> onOpenNet
                         "grade" -> onOpenGrade
+                        "exam" -> onOpenExam
                         "elec" -> onOpenElec
                         "mail" -> onOpenMail
+                        "service_time" -> onOpenServiceTime
                         else -> error("Unknown app id: ${entry.id}")
                     }
                     AppCard(
@@ -484,7 +490,9 @@ private fun appPresentation(id: String) = when (id) {
     "dorm" -> AppPresentation(Icons.Default.Bedtime, "晚点名签到 · 签到记录")
     "net" -> AppPresentation(Icons.Default.Wifi, "自动登录 · 在线设备管理")
     "grade" -> AppPresentation(Icons.Default.School, "各科成绩 · 学分绩点")
+    "exam" -> AppPresentation(Icons.AutoMirrored.Filled.EventNote, "考试时间 · 考场地点")
     "elec" -> AppPresentation(Icons.Default.Bolt, "剩余电量查询 · 在线缴费")
     "mail" -> AppPresentation(Icons.Default.Email, "兰大邮箱")
+    "service_time" -> AppPresentation(Icons.Default.Schedule, "校车 · 餐饮 · 浴室 · 图书馆")
     else -> error("Unknown app id: $id")
 }

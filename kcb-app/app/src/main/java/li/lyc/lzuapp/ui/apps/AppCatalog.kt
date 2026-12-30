@@ -8,8 +8,10 @@ object AppCatalog {
         AppCatalogEntry("dorm", "查寝"),
         AppCatalogEntry("net", "校园网"),
         AppCatalogEntry("grade", "成绩查询"),
+        AppCatalogEntry("exam", "考试安排"),
         AppCatalogEntry("elec", "宿舍电费"),
         AppCatalogEntry("mail", "邮箱"),
+        AppCatalogEntry("service_time", "服务时间"),
     )
 
     fun normalizeOrder(stored: List<String>): List<String> {

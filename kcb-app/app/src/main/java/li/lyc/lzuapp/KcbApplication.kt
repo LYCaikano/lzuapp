@@ -22,10 +22,12 @@ import li.lyc.lzuapp.data.db.AppDatabase
 import li.lyc.lzuapp.data.repo.CourseRepository
 import li.lyc.lzuapp.data.repo.EvalRepository
 import li.lyc.lzuapp.data.repo.EvalSafetyStore
+import li.lyc.lzuapp.data.repo.ExamRepository
 import li.lyc.lzuapp.data.repo.FdmRepository
 import li.lyc.lzuapp.data.repo.GradeRepository
 import li.lyc.lzuapp.data.repo.MailRepository
 import li.lyc.lzuapp.data.repo.NetRepository
+import li.lyc.lzuapp.data.repo.ServiceTimeRepository
 import li.lyc.lzuapp.data.repo.UpdateRepository
 import li.lyc.lzuapp.data.repo.YktRepository
 import li.lyc.lzuapp.net.DebugTls
@@ -167,6 +169,8 @@ class AppContainer(context: Context) {
 
     val netRepository: NetRepository by lazy { NetRepository(appContext, authStore) }
     val gradeRepository: GradeRepository by lazy { GradeRepository(api, repository) }
+    val examRepository: ExamRepository by lazy { ExamRepository(api, repository) }
+    val serviceTimeRepository: ServiceTimeRepository by lazy { ServiceTimeRepository(appContext, api) }
 
     private val coremailApi: CoremailApi by lazy { CoremailApi(baseHttpClient) }
     private val mailRepositoryDelegate = lazy { MailRepository(api, repository, coremailApi) }
